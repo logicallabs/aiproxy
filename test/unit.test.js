@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 
 import {
   PROMPTS,
@@ -15,6 +17,45 @@ import {
   runPrompt
 } from "./support.js";
 import worker from "../src/worker/worker.js";
+import { proxyProviderRequest } from "../src/core/proxy.js";
+import { executeDocumentTool } from "../src/core/document-tools.js";
+import { handleFinalModelTest } from "../src/node/model-test.js";
+
+function finalTestRequest(body, origin = "http://localhost:3210", address = "127.0.0.1") {
+  const req = Readable.from([Buffer.from(body)]);
+  req.socket = { remoteAddress: address };
+  req.headers = { origin };
+  return req;
+}
+
+test("final-draft endpoint enforces local origin and bounds before execution", async () => {
+  let executions = 0;
+  const executor = async () => { executions++; return { status: "completed" }; };
+  for (const [req, status] of [
+    [finalTestRequest("{}", "https://evil.example"), 403],
+    [finalTestRequest("{}", "http://localhost:3210", "192.0.2.1"), 403],
+    [finalTestRequest("{"), 400],
+    [finalTestRequest("x".repeat(256 * 1024 + 1)), 413]
+  ]) {
+    const response = await handleFinalModelTest(req, executor);
+    assert.equal(response.status, status);
+    assert.ok(JSON.parse(response.body).error);
+  }
+  assert.equal(executions, 0);
+});
+
+test("final-draft endpoint executes the supplied model and surfaces failures", async () => {
+  const model = { project: "project", main: "main", patch: "patch", turtle: "turtle" };
+  const result = await handleFinalModelTest(finalTestRequest(JSON.stringify(model)), async input => {
+    assert.deepEqual(input, model);
+    return { status: "error", error: "bad code" };
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(JSON.parse(result.body), { status: "error", error: "bad code" });
+  const failure = await handleFinalModelTest(finalTestRequest("{}"), async () => { throw new Error("offline"); });
+  assert.equal(failure.status, 500);
+  assert.match(JSON.parse(failure.body).error, /offline/);
+});
 
 const fastRetryOptions = {
   delayBaseMs: 0,
@@ -296,4 +337,577 @@ test("Worker rejects a non-object responseFormat without calling upstream", asyn
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+const documentationTools = [
+  { name: "fetch_document", parameters: { type: "object" } },
+  { name: "search_docs", parameters: { type: "object" } }
+];
+
+test("model testing requires opt-in and an authorized Node executor, and stays out of upstream payloads", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const gemini = provider === "gemini";
+    const tool = { name: "test_model", parameters: { type: "object" } };
+    const body = gemini
+      ? { contents: [], tools: [{ functionDeclarations: [tool] }] }
+      : { messages: [], tools: [{ type: "function", function: tool }] };
+    const call = gemini
+      ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "test_model", args: { steps: 3 } } }] } }] }
+      : { choices: [{ message: { role: "assistant", tool_calls: [{ id: "1", type: "function", function: { name: "test_model", arguments: '{"steps":3}' } }] } }] };
+    const final = gemini
+      ? { candidates: [{ content: { parts: [{ text: "done" }] } }] }
+      : { choices: [{ message: { content: "done" } }] };
+    let invocations = 0;
+    for (const [enabled, authorized] of [[false, true], [true, false], [true, true]]) {
+      const payload = { ...body, enableLocalModelTests: enabled };
+      const requests = [];
+      const responses = [call, final];
+      const result = await proxyProviderRequest({
+        provider, body: JSON.stringify(payload), config: workerEnv,
+        modelTest: authorized ? async args => { invocations++; assert.equal(args.steps, 3); return { status: "completed" }; } : undefined,
+        fetchImpl: async (url, options) => {
+          requests.push(JSON.parse(options.body));
+          return new Response(JSON.stringify(responses.shift()), { status: 200 });
+        }
+      });
+      if (enabled && !authorized) {
+        assert.equal(result.status, 403);
+        assert.equal(requests.length, 0);
+      } else {
+        assert.equal(result.status, 200);
+        assert.ok(requests.every(request => !("enableLocalModelTests" in request)));
+        const trace = JSON.parse(result.body).toolCalls[0].result;
+        if (enabled) assert.equal(trace.status, "completed");
+        else assert.match(trace.error, /not enabled/);
+      }
+    }
+    assert.equal(invocations, 1);
+  }
+});
+
+test("model-test traces identify the exact tested draft without changing tool results", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const model = { project: "project", main: "main", patch: "patch", turtle: "turtle", steps: 2 };
+    const tool = { name: "test_model", parameters: { type: "object" } };
+    const gemini = provider === "gemini";
+    const body = gemini
+      ? { contents: [], tools: [{ functionDeclarations: [tool] }], enableLocalModelTests: true }
+      : { messages: [], tools: [{ type: "function", function: tool }], enableLocalModelTests: true };
+    const call = gemini
+      ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "test_model", args: model } }] } }] }
+      : { choices: [{ message: { role: "assistant", tool_calls: [{ id: "1", type: "function", function: { name: "test_model", arguments: JSON.stringify(model) } }] } }] };
+    const final = gemini ? { candidates: [{ content: { parts: [{ text: "done" }] } }] }
+      : { choices: [{ message: { content: "done" } }] };
+    const result = { status: "error", error: "Invalid or unexpected token" };
+    const requests = [], responses = [call, final];
+    const response = await proxyProviderRequest({
+      provider, body: JSON.stringify(body), config: workerEnv, modelTest: async () => result,
+      fetchImpl: async (url, options) => {
+        requests.push(JSON.parse(options.body));
+        return new Response(JSON.stringify(responses.shift()), { status: 200 });
+      }
+    });
+    const trace = JSON.parse(response.body).toolCalls[0];
+    assert.deepEqual(trace.testedModel, {
+      project: model.project, main: model.main, patch: model.patch, turtle: model.turtle
+    });
+    assert.equal(trace.modelFingerprint, createHash("sha256").update(JSON.stringify([
+      model.project, model.main, model.patch, model.turtle
+    ])).digest("hex"));
+    assert.equal(trace.steps, 2);
+    assert.deepEqual(trace.result, result);
+    const received = gemini ? requests[1].contents.at(-1).parts[0].functionResponse.response
+      : JSON.parse(requests[1].messages.at(-1).content);
+    assert.deepEqual(received, result);
+  }
+});
+
+test("model-test traces exclude source without opt-in or above the size bound", async () => {
+  const tool = { name: "test_model", parameters: { type: "object" } };
+  for (const [enabled, size] of [[false, 10], [true, 256 * 1024]]) {
+    const model = { project: "x".repeat(size), main: "main", patch: "patch", turtle: "turtle" };
+    const responses = [
+      { choices: [{ message: { role: "assistant", tool_calls: [
+        { id: "1", type: "function", function: { name: "test_model", arguments: JSON.stringify(model) } }
+      ] } }] },
+      { choices: [{ message: { content: "done" } }] }
+    ];
+    const response = await proxyProviderRequest({
+      provider: "github", config: workerEnv,
+      body: JSON.stringify({ messages: [], tools: [{ type: "function", function: tool }], enableLocalModelTests: enabled }),
+      modelTest: async () => ({ status: "error", error: "Input too large" }),
+      fetchImpl: async () => new Response(JSON.stringify(responses.shift()), { status: 200 })
+    });
+    const trace = JSON.parse(response.body).toolCalls[0];
+    assert.ok(trace.modelFingerprint);
+    assert.equal(trace.testedModel, undefined);
+  }
+});
+
+async function runToolExchange(provider, body, responses, documentFetchImpl) {
+  const requests = [];
+  const result = await proxyProviderRequest({
+    provider,
+    body: JSON.stringify(body),
+    config: workerEnv,
+    documentFetchImpl: documentFetchImpl || (async (url) => new Response(`Documentation for ${url}: patch turtleStep Store.`, {
+      status: 200,
+      headers: { "Content-Type": "text/markdown" }
+    })),
+    fetchImpl: async (url, options) => {
+      requests.push({ url, body: JSON.parse(options.body) });
+      assert.ok(responses.length, "Unexpected upstream request");
+      return new Response(JSON.stringify(responses.shift()), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+  });
+  return { status: result.status, data: JSON.parse(result.body), requests };
+}
+
+test("Gemini tool calls preserve model parts and return document results before final text", async () => {
+  const modelContent = {
+    role: "model",
+    parts: [
+      { functionCall: { name: "fetch_document", args: { url: "https://nuwebkit.models.numerus.app/common/api/index.json" } }, thoughtSignature: "signature" },
+      { functionCall: { name: "search_docs", args: { query: "patch" } } }
+    ]
+  };
+  const result = await runToolExchange("gemini", {
+    contents: [{ role: "user", parts: [{ text: "Build a model" }] }],
+    tools: [{ functionDeclarations: documentationTools }],
+    responseFormat: { responseMimeType: "application/json" }
+  }, [
+    { candidates: [{ content: modelContent }] },
+    { candidates: [{ content: { parts: [{ text: '{"project":"ok"}' }] } }] }
+  ]);
+  assert.equal(result.status, 200);
+  assert.equal(result.data.text, '{"project":"ok"}');
+  assert.deepEqual(result.data.toolCalls.map((call) => call.name), ["fetch_document", "search_docs"]);
+  assert.match(result.data.toolCalls[0].result.contentPreview, /Documentation for/);
+  assert.equal(result.requests.length, 2);
+  assert.deepEqual(result.requests[1].body.contents[1], modelContent);
+  const parts = result.requests[1].body.contents[2].parts;
+  assert.deepEqual(parts.map((part) => part.functionResponse.name), ["fetch_document", "search_docs"]);
+  assert.match(parts[0].functionResponse.response.content, /Documentation for/);
+  assert.ok(parts[1].functionResponse.response.matches.length > 0);
+  assert.equal(result.requests[1].body.generationConfig.responseMimeType, "application/json");
+});
+
+test("OpenAI-compatible tool calls preserve IDs and return document results", async () => {
+  const assistantMessage = {
+    role: "assistant",
+    content: null,
+    tool_calls: [
+      { id: "call-1", type: "function", function: { name: "fetch_document", arguments: '{"url":"https://nuwebkit.models.numerus.app/common/api/index.json"}' } },
+      { id: "call-2", type: "function", function: { name: "search_docs", arguments: '{"query":"patch"}' } }
+    ]
+  };
+  const result = await runToolExchange("github", {
+    model: "test",
+    messages: [{ role: "user", content: "Build a model" }],
+    tools: documentationTools.map((fn) => ({ type: "function", function: fn }))
+  }, [
+    { choices: [{ message: assistantMessage }] },
+    { choices: [{ message: { role: "assistant", content: "final answer" } }] }
+  ]);
+  assert.equal(result.status, 200);
+  assert.equal(result.data.text, "final answer");
+  assert.deepEqual(result.data.toolCalls.map((call) => call.name), ["fetch_document", "search_docs"]);
+  assert.deepEqual(result.requests[1].body.messages[1], assistantMessage);
+  const results = result.requests[1].body.messages.slice(2);
+  assert.deepEqual(results.map((message) => message.tool_call_id), ["call-1", "call-2"]);
+  assert.equal(results[0].role, "tool");
+  assert.match(JSON.parse(results[0].content).content, /Documentation for/);
+  assert.equal(results[1].role, "tool");
+  assert.ok(JSON.parse(results[1].content).matches.length > 0);
+});
+
+test("Document failures are returned to the model and shown in the tool trace", async () => {
+  const result = await runToolExchange("github", {
+    model: "test",
+    messages: [],
+    tools: documentationTools.map((fn) => ({ type: "function", function: fn }))
+  }, [
+    { choices: [{ message: { role: "assistant", tool_calls: [
+      { id: "call-1", type: "function", function: {
+        name: "fetch_document", arguments: '{"url":"https://nuwebkit.models.numerus.app/missing"}'
+      } }
+    ] } }] },
+    { choices: [{ message: { content: "document unavailable" } }] }
+  ], async () => new Response("Not found", { status: 404 }));
+  assert.equal(result.status, 200);
+  assert.match(result.data.toolCalls[0].result.error, /HTTP 404/);
+  assert.match(JSON.parse(result.requests[1].body.messages[1].content).error, /HTTP 404/);
+});
+
+test("Tool orchestration rejects invalid or undeclared calls without another upstream request", async () => {
+  const tools = documentationTools.map((fn) => ({ type: "function", function: fn }));
+  for (const [name, args, expected] of [
+    ["fetch_document", "{", /Invalid JSON arguments/],
+    ["search_docs", '{"query":""}', /non-empty string/],
+    ["other_tool", "{}", /Undeclared tool/]
+  ]) {
+    const result = await runToolExchange("github", { model: "test", messages: [], tools }, [{
+      choices: [{ message: { role: "assistant", tool_calls: [
+        { id: "call-1", type: "function", function: { name, arguments: args } }
+      ] } }]
+    }]);
+    assert.equal(result.status, 502);
+    assert.match(result.data.error, expected);
+    assert.equal(result.requests.length, 1);
+  }
+});
+
+test("Tool orchestration requests final progress at the limit for OpenAI-compatible providers", async () => {
+  const body = {
+    model: "test",
+    messages: [],
+    tools: documentationTools.map((fn) => ({ type: "function", function: fn }))
+  };
+  const call = { choices: [{ message: { role: "assistant", tool_calls: [
+    { id: "call-1", type: "function", function: { name: "search_docs", arguments: '{"query":"patch"}' } }
+  ] } }] };
+  const bounded = await runToolExchange("github", body, [
+    ...Array(4).fill(call),
+    { choices: [{ message: { content: "Progress; further testing needed." } }] }
+  ]);
+  assert.equal(bounded.status, 200);
+  assert.equal(bounded.data.text, "Progress; further testing needed.");
+  assert.equal(bounded.data.toolLimitReached, true);
+  assert.equal(bounded.data.toolCalls.length, 4);
+  assert.equal(bounded.requests.length, 5);
+  const finalRequest = bounded.requests[4].body;
+  assert.equal(finalRequest.tool_choice, "none");
+  assert.match(finalRequest.messages.at(-1).content, /limit.*reached/i);
+  assert.equal(finalRequest.messages.at(-2).role, "tool");
+
+  const ignored = await runToolExchange("github", body, Array(5).fill(call));
+  assert.equal(ignored.status, 502);
+  assert.match(ignored.data.error, /after the tool-call limit/i);
+  assert.equal(ignored.data.toolLimitReached, true);
+  assert.equal(ignored.data.toolCalls.length, 4);
+  assert.equal(ignored.requests.length, 5);
+
+  const missing = await runToolExchange("github", body, [call, { choices: [{ message: { content: null } }] }]);
+  assert.equal(missing.status, 502);
+  assert.match(missing.data.error, /no final text/i);
+  assert.equal(missing.data.toolCalls.length, 1);
+});
+
+test("Gemini receives tool results and a finalization instruction at the limit", async () => {
+  const body = {
+    contents: [{ role: "user", parts: [{ text: "Build a model" }] }],
+    tools: [{ functionDeclarations: documentationTools }],
+    requireToolCall: true,
+    responseFormat: { responseMimeType: "application/json" }
+  };
+  const call = { candidates: [{ content: { role: "model", parts: [
+    { functionCall: { name: "search_docs", args: { query: "patch" } }, thoughtSignature: "signature" }
+  ] } }] };
+  const bounded = await runToolExchange("gemini", body, [
+    ...Array(4).fill(call),
+    { candidates: [{ content: { parts: [{ text: '{"message":"Further testing needed."}' }] } }] }
+  ]);
+  assert.equal(bounded.status, 200);
+  assert.equal(bounded.data.toolLimitReached, true);
+  assert.equal(bounded.data.toolCalls.length, 4);
+  assert.equal(bounded.data.text, '{"message":"Further testing needed."}');
+  const finalRequest = bounded.requests[4].body;
+  assert.equal(finalRequest.toolConfig.functionCallingConfig.mode, "NONE");
+  assert.equal(finalRequest.generationConfig.responseMimeType, "application/json");
+  assert.equal(finalRequest.contents.at(-1).parts[0].functionResponse.name, "search_docs");
+  assert.match(finalRequest.contents.at(-1).parts[1].text, /limit.*reached/i);
+});
+
+test("Tool-enabled requests report no calls and legacy requests keep their response shape", async () => {
+  const response = { choices: [{ message: { content: "ok" } }] };
+  const tools = documentationTools.map((fn) => ({ type: "function", function: fn }));
+  const withTools = await runToolExchange("github", { model: "test", messages: [], tools }, [response]);
+  assert.deepEqual(withTools.data, { text: "ok", toolCalls: [] });
+  const legacy = await runToolExchange("github", { model: "test", messages: [] }, [response]);
+  assert.deepEqual(legacy.data, { text: "ok" });
+});
+
+test("Tool orchestration carries multiple rounds forward in one conversation", async () => {
+  const toolCall = (id, name, args) => ({ choices: [{ message: {
+    role: "assistant",
+    tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }]
+  } }] });
+  const result = await runToolExchange("github", {
+    model: "test",
+    messages: [{ role: "user", content: "Build a model" }],
+    tools: documentationTools.map((fn) => ({ type: "function", function: fn }))
+  }, [
+    toolCall("call-1", "search_docs", { query: "patch" }),
+    toolCall("call-2", "fetch_document", { url: "https://nuwebkit.models.numerus.app/common/api/index.json" }),
+    { choices: [{ message: { content: "finished" } }] }
+  ]);
+  assert.equal(result.status, 200);
+  assert.equal(result.data.text, "finished");
+  assert.deepEqual(result.requests[2].body.messages.map((message) => message.role),
+    ["user", "assistant", "tool", "assistant", "tool"]);
+  assert.deepEqual(result.requests[2].body.messages.filter((message) => message.role === "tool")
+    .map((message) => message.tool_call_id), ["call-1", "call-2"]);
+});
+
+test("Required Gemini tool call is forced only for the first provider response", async () => {
+  const toolConfig = { functionCallingConfig: { mode: "AUTO" } };
+  const result = await runToolExchange("gemini", {
+    contents: [{ role: "user", parts: [{ text: "Test" }] }],
+    tools: [{ functionDeclarations: documentationTools }],
+    toolConfig,
+    generationConfig: { temperature: 0.2 },
+    responseFormat: { responseMimeType: "application/json", responseSchema: { type: "OBJECT" } },
+    requireToolCall: true
+  }, [
+    { candidates: [{ content: { role: "model", parts: [
+      { functionCall: { name: "search_docs", args: { query: "patch" } } }
+    ] } }] },
+    { candidates: [{ content: { parts: [{ text: "done" }] } }] }
+  ]);
+  assert.equal(result.status, 200);
+  assert.equal(result.requests[0].body.toolConfig.functionCallingConfig.mode, "ANY");
+  assert.equal(result.requests[0].body.requireToolCall, undefined);
+  assert.deepEqual(result.requests[0].body.generationConfig, { temperature: 0.2 });
+  assert.deepEqual(result.requests[1].body.toolConfig, toolConfig);
+  assert.deepEqual(result.requests[1].body.generationConfig, {
+    temperature: 0.2, responseMimeType: "application/json", responseSchema: { type: "OBJECT" }
+  });
+  assert.equal(result.data.toolCalls[0].name, "search_docs");
+});
+
+test("Required OpenAI-compatible tool call is forced only for the first provider response", async () => {
+  const result = await runToolExchange("github", {
+    model: "test",
+    messages: [{ role: "user", content: "Test" }],
+    tools: documentationTools.map((fn) => ({ type: "function", function: fn })),
+    requireToolCall: true
+  }, [
+    { choices: [{ message: { role: "assistant", tool_calls: [
+      { id: "call-1", type: "function", function: { name: "search_docs", arguments: '{"query":"patch"}' } }
+    ] } }] },
+    { choices: [{ message: { content: "done" } }] }
+  ]);
+  assert.equal(result.status, 200);
+  assert.equal(result.requests[0].body.tool_choice, "required");
+  assert.equal(result.requests[0].body.requireToolCall, undefined);
+  assert.equal(result.requests[1].body.tool_choice, undefined);
+});
+
+test("Required tool mode rejects invalid requests and providers that make no call", async () => {
+  for (const body of [
+    { model: "test", messages: [], requireToolCall: true },
+    { model: "test", messages: [], requireToolCall: "true" }
+  ]) {
+    const result = await runToolExchange("github", body, []);
+    assert.equal(result.status, 400);
+    assert.match(result.data.error, /requireToolCall/);
+    assert.equal(result.requests.length, 0);
+  }
+  const result = await runToolExchange("github", {
+    model: "test",
+    messages: [],
+    tools: documentationTools.map((fn) => ({ type: "function", function: fn })),
+    requireToolCall: true
+  }, [{ choices: [{ message: { content: "done" } }] }]);
+  assert.equal(result.status, 502);
+  assert.match(result.data.error, /did not make the required tool call/);
+  assert.deepEqual(result.data.toolCalls, []);
+});
+
+test("Required model tests force the named tool, restore settings, and reject bypasses", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const gemini = provider === "gemini";
+    const model = { project: "project", main: "main", patch: "patch", turtle: "turtle" };
+    const tools = [...documentationTools, { name: "test_model", parameters: { type: "object" } }];
+    const choice = gemini
+      ? { toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+          generationConfig: { temperature: 0.1 },
+          responseFormat: { responseMimeType: "application/json" } }
+      : { tool_choice: "auto" };
+    const body = { ...choice, enableLocalModelTests: true, requireModelTest: true, requireToolCall: true,
+      ...(gemini ? { contents: [], tools: [{ functionDeclarations: tools }] }
+        : { messages: [], tools: tools.map(fn => ({ type: "function", function: fn })) }) };
+    const call = (name, args) => gemini
+      ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name, args } }] } }] }
+      : { choices: [{ message: { role: "assistant", tool_calls: [
+          { id: "call", type: "function", function: { name, arguments: JSON.stringify(args) } }
+        ] } }] };
+    const final = gemini
+      ? { candidates: [{ content: { parts: [{ text: "Report" }] } }] }
+      : { choices: [{ message: { content: "Report" } }] };
+    for (const [first, expectedExecutions] of [
+      [call("test_model", model), 1], [final, 0], [call("search_docs", { query: "patch" }), 0]
+    ]) {
+      const responses = [first, final], requests = [];
+      let executions = 0;
+      const response = await proxyProviderRequest({
+        provider, body: JSON.stringify(body), config: workerEnv,
+        modelTest: async () => { executions++; return { status: "error", error: "Runtime failure" }; },
+        documentFetchImpl: async () => { throw new Error("Documentation cannot satisfy the requirement"); },
+        fetchImpl: async (url, options) => {
+          requests.push(JSON.parse(options.body));
+          assert.ok(responses.length, "Unexpected provider retry");
+          return new Response(JSON.stringify(responses.shift()), { status: 200 });
+        }
+      });
+      assert.equal(requests[0].requireModelTest, undefined);
+      assert.equal(requests[0].enableLocalModelTests, undefined);
+      if (gemini) {
+        assert.deepEqual(requests[0].toolConfig.functionCallingConfig,
+          { mode: "ANY", allowedFunctionNames: ["test_model"] });
+        assert.deepEqual(requests[0].generationConfig, { temperature: 0.1 });
+      } else {
+        assert.deepEqual(requests[0].tool_choice, { type: "function", function: { name: "test_model" } });
+      }
+      const data = JSON.parse(response.body);
+      assert.equal(executions, expectedExecutions);
+      if (expectedExecutions) {
+        assert.equal(response.status, 200);
+        assert.equal(executions, 1);
+        assert.equal(data.toolCalls[0].result.status, "error", "A required call does not guarantee a pass");
+        if (gemini) {
+          assert.deepEqual(requests[1].toolConfig, choice.toolConfig);
+          assert.deepEqual(requests[1].generationConfig,
+            { temperature: 0.1, responseMimeType: "application/json" });
+        } else assert.equal(requests[1].tool_choice, "auto");
+      } else {
+        assert.equal(response.status, 502);
+        assert.match(data.error, /required test_model.*rejected/i);
+        assert.equal(requests.length, 1);
+        assert.deepEqual(data.toolCalls, []);
+      }
+    }
+    for (const invalid of [
+      { ...body, requireModelTest: "true" },
+      { ...body, enableLocalModelTests: false },
+      { ...body, tools: [] }
+    ]) {
+      const response = await proxyProviderRequest({
+        provider, body: JSON.stringify(invalid), config: workerEnv, modelTest: async () => ({}),
+        fetchImpl: async () => { throw new Error("Invalid requests must not reach the provider"); }
+      });
+      assert.equal(response.status, 400);
+      assert.match(JSON.parse(response.body).error, /requireModelTest/);
+    }
+  }
+});
+
+test("Document retrieval pages long documents and caches them for the request", async () => {
+  const content = "x".repeat(24005);
+  let requests = 0;
+  const fetchDocument = async () => {
+    requests += 1;
+    return new Response(content, { headers: { "Content-Type": "text/markdown" } });
+  };
+  const cache = new Map();
+  const url = "https://nuwebkit.models.numerus.app/common/api/reference.md";
+  const first = await executeDocumentTool("fetch_document", { url }, fetchDocument, cache);
+  assert.equal(first.content.length, 24000);
+  assert.equal(first.truncated, true);
+  assert.equal(first.nextOffset, 24000);
+  const second = await executeDocumentTool("fetch_document", { url, offset: first.nextOffset }, fetchDocument, cache);
+  assert.equal(second.content, "xxxxx");
+  assert.equal(second.truncated, false);
+  assert.equal(requests, 1);
+  const invalid = await executeDocumentTool("fetch_document", { url, offset: -1 }, fetchDocument, cache);
+  assert.match(invalid.error, /offset/);
+  const nullOffset = await executeDocumentTool("fetch_document", { url, offset: null }, fetchDocument, cache);
+  assert.match(nullOffset.error, /offset/);
+});
+
+test("Document retrieval rejects unsafe hosts and redirects before making external requests", async () => {
+  const visited = [];
+  const fetchDocument = async (url) => {
+    visited.push(url);
+    return new Response(null, { status: 302, headers: { Location: "http://127.0.0.1/private" } });
+  };
+  const direct = await executeDocumentTool("fetch_document", {
+    url: "https://nuwebkit.models.numerus.app.attacker.example/doc"
+  }, fetchDocument, new Map());
+  assert.match(direct.error, /not on an allowed HTTPS host/);
+  assert.equal(visited.length, 0);
+  const redirected = await executeDocumentTool("fetch_document", {
+    url: "https://nuwebkit.models.numerus.app/doc"
+  }, fetchDocument, new Map());
+  assert.match(redirected.error, /not on an allowed HTTPS host/);
+  assert.deepEqual(visited, ["https://nuwebkit.models.numerus.app/doc"]);
+});
+
+test("Document retrieval follows allowed redirects and reports HTTP, type and size errors", async () => {
+  const url = "https://nuwebkit.models.numerus.app/common/api/index.json";
+  const redirected = await executeDocumentTool("fetch_document", { url }, async (requested) =>
+    requested === url
+      ? new Response(null, { status: 308, headers: { Location: "/common/api/reference.md" } })
+      : new Response("reference", { headers: { "Content-Type": "text/markdown" } }), new Map());
+  assert.equal(redirected.url, "https://nuwebkit.models.numerus.app/common/api/reference.md");
+  assert.equal(redirected.content, "reference");
+  for (const [response, expected] of [
+    [new Response("missing", { status: 404 }), /HTTP 404/],
+    [new Response("not text", { headers: { "Content-Type": "application/pdf" } }), /content type/],
+    [new Response("x".repeat(2 * 1024 * 1024 + 1), { headers: { "Content-Type": "text/plain" } }), /size limit/]
+  ]) {
+    const result = await executeDocumentTool("fetch_document", { url }, async () => response, new Map());
+    assert.match(result.error, expected);
+  }
+});
+
+test("NetLogo model library XML can be fetched and paged without accepting arbitrary binary URLs", async () => {
+  const url = "https://www.netlogoweb.org/assets/modelslib/Sample%20Models/Computer%20Science/SmoothLife.nlogox";
+  const content = '<?xml version="1.0"?><model version="7"><code><![CDATA[' + "x".repeat(24000) + "]]></code></model>";
+  let requests = 0;
+  const fetchDocument = async () => {
+    requests++;
+    return new Response(content, { headers: { "Content-Type": "application/octet-stream" } });
+  };
+  const cache = new Map();
+  const first = await executeDocumentTool("fetch_document", { url }, fetchDocument, cache);
+  const second = await executeDocumentTool("fetch_document", { url, offset: first.nextOffset }, fetchDocument, cache);
+  assert.equal(first.content + second.content, content);
+  assert.equal(second.truncated, false);
+  assert.equal(requests, 1);
+  for (const body of [new Uint8Array([0xff, 0x00]), "not a model", "<model>\0</model>"]) {
+    const invalid = await executeDocumentTool("fetch_document", { url },
+      async () => new Response(body, { headers: { "Content-Type": "application/octet-stream" } }), new Map());
+    assert.match(invalid.error, /Document read failed|not valid XML text/);
+  }
+  for (const unsafeUrl of [
+    "https://www.netlogoweb.org/other/model.nlogox",
+    "https://www.netlogoweb.org/assets/modelslib/other.bin",
+    "https://www.netlogoweb.org.attacker.example/assets/modelslib/model.nlogox"
+  ]) {
+    const rejected = await executeDocumentTool("fetch_document", { url: unsafeUrl }, fetchDocument, new Map());
+    assert.match(rejected.error, /not on an allowed HTTPS host/);
+  }
+  const redirected = await executeDocumentTool("fetch_document", { url }, async () =>
+    new Response(null, { status: 302, headers: { Location: "/private/model.nlogox" } }), new Map());
+  assert.match(redirected.error, /not on an allowed HTTPS host/);
+  const binary = await executeDocumentTool("fetch_document",
+    { url: "https://nuwebkit.models.numerus.app/other.nlogox" },
+    async () => new Response(content, { headers: { "Content-Type": "application/octet-stream" } }), new Map());
+  assert.match(binary.error, /Unsupported document content type/);
+});
+
+test("Documentation search returns relevant bounded excerpts with source locations", async () => {
+  let requests = 0;
+  const fetchDocument = async (url) => {
+    requests += 1;
+    const content = url.includes("/api/")
+      ? "API reference: turtleStep runs during the turtle lifecycle."
+      : "Other reference information.";
+    return new Response(content, { headers: { "Content-Type": "text/markdown" } });
+  };
+  const cache = new Map();
+  const result = await executeDocumentTool("search_docs", { query: "How does turtleStep run?" }, fetchDocument, cache);
+  assert.equal(requests, 3);
+  assert.ok(result.matches.length > 0);
+  assert.match(result.matches[0].url, /\/api\/reference\.md$/);
+  assert.match(result.matches[0].excerpt, /turtleStep/);
+  assert.ok(Number.isInteger(result.matches[0].offset));
+  assert.ok(result.matches.every((match) => match.excerpt.length <= 600));
+  const empty = await executeDocumentTool("search_docs", { query: "no_such_documentation_term" }, fetchDocument, cache);
+  assert.deepEqual(empty.matches, []);
+  assert.equal(requests, 3);
 });

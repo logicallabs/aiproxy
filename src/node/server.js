@@ -7,6 +7,7 @@ import { resolveConfig } from "../core/config.js";
 import { buildCorsHeaders, toTextResponse } from "../core/http.js";
 import { proxyProviderRequest } from "../core/proxy.js";
 import { resolveProvider } from "../core/routes.js";
+import { executeModelTest, isAllowedModelTestRequest, handleFinalModelTest } from "./model-test.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -94,6 +95,10 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname;
 
   if (req.method === "POST") {
+    if (pathname === "/api/test-model") {
+      applyResponse(res, await handleFinalModelTest(req));
+      return;
+    }
     const provider = resolveProvider(pathname);
     if (provider) {
       const body = await readRequestBody(req);
@@ -101,7 +106,8 @@ const server = http.createServer(async (req, res) => {
         provider,
         body,
         config,
-        fetchImpl: fetch
+        fetchImpl: fetch,
+        modelTest: isAllowedModelTestRequest(req) ? executeModelTest : undefined
       });
       applyResponse(res, response);
       return;
@@ -119,6 +125,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(config.PORT, () => {
-  console.log(`Unified server running on http://localhost:${config.PORT}`);
+  console.log(`Unified server running on http://localhost:${server.address().port}`);
   logStartupWarnings();
 });

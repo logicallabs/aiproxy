@@ -39,6 +39,36 @@ Requests may include a top-level `responseFormat` object. The proxy removes this
 
 The upstream response text is returned verbatim for structured output. A `null` value is stripped and treated as absent; other non-object values return `400`. Requests without `responseFormat` are forwarded byte-for-byte unchanged.
 
+### Documentation tools
+
+Studio declares `fetch_document(url, offset?)` and `search_docs(query)` using the provider's native tool format. Fetch allows HTTPS on `nuwebkit.models.numerus.app` and `my-xtndproxy.nuwebkit-xtnd.workers.dev`, plus `.nlogox` files under `www.netlogoweb.org/assets/modelslib/`. NetLogo files served as `application/octet-stream` must decode as UTF-8 text and begin with a model XML element. Fetch checks redirects and limits each document to 2 MiB and 15 seconds. It returns up to 24,000 UTF-16 code units per call, with `nextOffset` for continuing. Search performs keyword matching on the canonical API, guide, and model `reference.md` files, returning up to five source-linked excerpts; it does not search the NetLogo library. Documents are cached only during a single proxy request. Errors are returned to the model as tool results.
+
+The proxy allows up to four tool-call rounds per request. After the fourth round it disables further tool calls and asks the provider to return its progress, noting unverified changes. The response includes `toolLimitReached: true` when this happens; a provider that ignores the restriction or fails to respond still returns an error. For requests with `tools`, the proxy includes `toolCalls` alongside the final `text` or error, listing each executed tool's name and result. Document content in this trace is limited to a preview; the model receives the full requested page. An empty list means no calls were made. Tool exchanges are not retained across separate requests.
+
+For `test_model`, the trace includes `steps` and, when all four code fields are strings, a `modelFingerprint`: SHA-256 of the UTF-8 JSON array `[project, main, patch, turtle]`. When local testing is authorized, the trace also returns those code fields as `testedModel` (up to 256 KiB) so Studio can compare them with the displayed draft. Studio keeps the tested code in conversation memory, does not include it in the metadata log or automatic follow-up evidence, and verifies its fingerprint before showing a diff. The proxy does not retain test results or model code across requests.
+
+For testing, Studio's optional **Require a tool call** checkbox adds `requireToolCall: true` to the request. The proxy asks the provider to require a function call on the first response only, then restores the original tool-selection setting for subsequent responses. For Gemini, it also temporarily removes the JSON response format during the forced call and restores it afterwards, because Gemini rejects that combination. Providers or models that do not support this mode return an error.
+
+### Local model smoke tests
+
+Studio's unchecked **Allow local model tests** option exposes `test_model` to the AI for that request. Only the Node server accepts the opt-in, and only from a loopback client with the exact Studio origin `http://localhost:3210`; the Worker and other origins cannot run models. If necessary, set `MODEL_TEST_ORIGIN` to the exact trusted local Studio origin before starting the proxy; only localhost, 127.0.0.1, and ::1 origins are accepted. The browser sends complete model code to the local proxy; tool results are returned to the AI provider. The metadata-only browser log does not store code or results.
+
+Enable **Require model test** for requests that must execute a test. It sends `requireModelTest: true`, which requires local testing to be enabled and `test_model` to be declared. The proxy forces that named function on the first response (Gemini `ANY` with `allowedFunctionNames`, or OpenAI-compatible named `tool_choice`), then restores the original settings, including Gemini's JSON response format. Text-only and documentation-only first responses are rejected; a documentation call cannot satisfy this requirement. Studio also rejects missing test traces before accepting output, including from older proxies. Rejection preserves previous code and documentation. A required call may still report a failed or unavailable test; it does not guarantee a pass, final-code identity, or truthful interpretation by the AI. Existing result and exact-draft warnings still apply. The checkbox stays selected for subsequent sends until cleared; turning off local testing clears it. Requests without this option keep existing behavior.
+
+Install and start Docker Desktop. From this repository, build the local image (adjust the NuWebKit path if needed):
+
+```bash
+PATH="$HOME/.docker/bin:$PATH" docker build --build-context nuwebkit=../numerus-nuwebkit/public/common -f docker/model-test.Dockerfile -t nuwebkit-model-test:local .
+```
+
+Rebuild when the NuWebKit runtime or runner changes. `DOCKER_BIN` may specify the Docker executable; otherwise the proxy uses `~/.docker/bin/docker` when present, then `docker` on PATH. Restart the local proxy and reload Studio after installing changes. The test container has no network or host mounts, runs as a non-root user with a read-only filesystem, a limited temporary filesystem, dropped capabilities, and CPU, memory, process, output, and 15-second execution limits. At most one test runs at a time; the proxy removes the container after execution or timeout.
+
+The tool initializes supported cell/agent models with default input values, then runs 1–10 steps (default 5), reporting color counts and changes, agent counts and movement, and display values. It does not exercise browser UI, custom user interactions, or every possible project configuration. A completed test is not a correctness verdict; unsupported models and runtime errors are reported.
+
+When local model tests are enabled, Studio also sends each complete generated code draft directly to the Node-only `/api/test-model` endpoint for an independent smoke test. This endpoint uses the same loopback and exact-origin restrictions, input limit, container isolation, and concurrency limit as `test_model`. Studio retains recent results in the current conversation and includes bounded evidence in follow-up requests to the AI provider. The user may also prepare a follow-up containing a failure and the exact draft. A final-draft test is separate from the AI's four-test request limit.
+
+Snapshots include `centerAgents` and `centerColor` for the middle cell of an odd-sized Cartesian grid, or `null` when unavailable, plus `initialAgentsRemaining` by object identity. On a step error, completed snapshots are retained while the smoke status remains an error.
+
 ## Runtime Requirement
 
 - Node.js `>=18.0.0`

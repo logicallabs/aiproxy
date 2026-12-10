@@ -1,0 +1,4 @@
+**
+!docker/
+!docker/model-test-runner.mjs
+!docker/model-test.Dockerfile
