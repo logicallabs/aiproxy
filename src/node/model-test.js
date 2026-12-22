@@ -131,6 +131,9 @@ async function handleFinalModelTest(req, executor = executeModelTest) {
   } catch {
     return toJsonResponse(400, { error: "Model test request must contain valid JSON." });
   }
+  if (input?.clientTools === true) {
+    return toJsonResponse(400, { error: "Browser tool requests must use a provider endpoint." });
+  }
   try {
     return toJsonResponse(200, await executor(input));
   } catch (error) {

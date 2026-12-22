@@ -344,6 +344,248 @@ const documentationTools = [
   { name: "search_docs", parameters: { type: "object" } }
 ];
 
+test("browser handoff preserves mixed tool ordering, native IDs and provider settings", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const gemini = provider === "gemini";
+    const model = { project: "p", main: "m", patch: "a", turtle: "t" };
+    const names = ["fetch_document", "test_model", "fetch_document", "run_rpl"];
+    const args = [{ url: "https://nuwebkit.models.numerus.app/common/doc/reference.md" }, model,
+      { url: "https://nuwebkit.models.numerus.app/common/doc/reference.md" }, { command: "get XTM" }];
+    const assistant = gemini
+      ? { role: "model", parts: names.map((name, i) => ({ thoughtSignature: `sig${i}`, functionCall: { name, args: args[i], ...(i === 1 ? { id: "native-id" } : {}) } })) }
+      : { role: "assistant", tool_calls: names.map((name, i) => ({ id: `id${i}`, type: "function", function: { name, arguments: JSON.stringify(args[i]) } })) };
+    const requests = [];
+    let docs = 0, executions = 0;
+    const fetchImpl = async (_url, options) => {
+      requests.push(JSON.parse(options.body));
+      return Response.json(requests.length === 1
+        ? gemini ? { candidates: [{ content: assistant }] } : { choices: [{ message: assistant }] }
+        : gemini ? { candidates: [{ content: { parts: [{ text: "done" }] } }] } : { choices: [{ message: { content: "done" } }] });
+    };
+    const options = { provider, config: workerEnv, fetchImpl,
+      documentFetchImpl: async () => { docs++; return new Response("Reference", { headers: { "content-type": "text/plain" } }); },
+      modelTest: () => { executions++; }, rplCommand: () => { executions++; } };
+    const tools = names.map(name => ({ name, parameters: { type: "object" } }));
+    const body = gemini ? { contents: [], tools: [{ functionDeclarations: tools }], responseFormat: { responseMimeType: "application/json" } }
+      : { messages: [], tools: tools.map(tool => ({ type: "function", function: tool })), responseFormat: { type: "json_object" } };
+    const send = async input => {
+      const response = await proxyProviderRequest({ ...options, body: JSON.stringify(input) });
+      return { status: response.status, data: JSON.parse(response.body) };
+    };
+    let result = await send({ ...body, clientTools: true, enableLocalModelTests: true, rplSession: "browser-session", requireModelTest: true });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.clientToolCalls[0].id, gemini ? "native-id" : "id1");
+    assert.deepEqual(result.data.toolCalls.map(call => call.name), ["fetch_document"]);
+    assert.equal(docs, 1);
+    result = await send({ clientTools: true, continuation: result.data.continuation, clientToolResults: [{ id: gemini ? "native-id" : "id1", result: { status: "completed" } }] });
+    assert.equal(result.data.clientToolCalls[0].id, gemini ? "client-0-3" : "id3");
+    assert.deepEqual(result.data.toolCalls.map(call => call.name), names.slice(0, 3));
+    assert.deepEqual(result.data.toolCalls[1].testedModel, model);
+    assert.equal(docs, 2);
+    result = await send({ clientTools: true, continuation: result.data.continuation,
+      clientToolResults: [{ id: gemini ? "client-0-3" : "id3", result: { response: "5" } }] });
+    assert.equal(result.data.text, "done");
+    assert.deepEqual(result.data.toolCalls.map(call => call.name), names);
+    assert.equal(executions, 0);
+    const final = requests[1];
+    assert.equal(final.clientTools, undefined);
+    assert.equal(final.enableLocalModelTests, undefined);
+    assert.equal(final.rplSession, undefined);
+    if (gemini) {
+      assert.deepEqual(final.contents[0], assistant);
+      assert.equal(final.contents[1].parts[1].functionResponse.id, "native-id");
+      assert.equal(final.contents[1].parts[3].functionResponse.id, undefined);
+      assert.equal(final.generationConfig.responseMimeType, "application/json");
+      assert.equal(final.toolConfig, undefined);
+    } else {
+      assert.equal(final.messages[2].tool_call_id, "id1");
+      assert.deepEqual(final.response_format, { type: "json_object" });
+      assert.equal(final.tool_choice, undefined);
+    }
+  }
+});
+
+test("browser continuation validates IDs, size, endpoint and result without running Node tools", async () => {
+  const tool = { name: "test_model", parameters: { type: "object" } };
+  let upstream = 0, execution = 0;
+  const opts = { provider: "github", config: workerEnv, fetchImpl: async (url) => {
+    assert.equal(url, workerEnv.GH_URL);
+    upstream++;
+    return Response.json({ choices: [{ message: { tool_calls: [{ id: "one", type: "function", function: { name: "test_model", arguments: "{}" } }] } }] });
+  }, modelTest: () => { execution++; }, browserModelTest: () => { execution++; }, rplCommand: () => { execution++; } };
+  const send = async input => {
+    const response = await proxyProviderRequest({ ...opts, body: JSON.stringify(input) });
+    return response.status;
+  };
+  const initial = await proxyProviderRequest({ ...opts, body: JSON.stringify({ clientTools: true, enableLocalModelTests: true,
+    messages: [], tools: [{ type: "function", function: tool }] }) });
+  const state = JSON.parse(initial.body).continuation;
+  for (const input of [
+    { continuation: state, clientToolResults: [{ id: "one", result: {} }] },
+    { clientTools: true, continuation: state, clientToolResults: [{ id: "wrong", result: {} }] },
+    { clientTools: true, continuation: state, clientToolResults: [{ id: "one", result: "not-an-object" }] },
+    { clientTools: true, continuation: state, clientToolResults: [{ id: "one", result: { data: "x".repeat(256 * 1024) } }] },
+    { clientTools: true, continuation: { ...state, provider: "gemini" }, clientToolResults: [{ id: "one", result: {} }] },
+    { clientTools: true, continuation: { ...state, upstreamUrl: "https://attacker.example/" }, clientToolResults: [{ id: "one", result: {} }] },
+    { clientTools: true, continuation: { ...state, settings: { ...state.settings, upstreamUrl: "https://attacker.example/", modelTest: true } }, clientToolResults: [{ id: "one", result: {} }] },
+    { clientTools: true, continuation: { ...state, payload: { ...state.payload, clientTools: false } }, clientToolResults: [{ id: "one", result: {} }] },
+    { clientTools: true, continuation: { ...state, padding: "x".repeat(2 * 1024 * 1024) }, clientToolResults: [{ id: "one", result: {} }] },
+    { clientTools: true, continuation: state, clientToolResults: [{ id: "one", result: {} }], responseFormat: {} }
+  ]) assert.equal(await send(input), 400);
+  assert.equal(await send({ clientTools: true, messages: [], padding: "x".repeat(2 * 1024 * 1024) }), 413);
+  assert.equal(await send({ clientTools: true, continuation: state,
+    clientToolResults: [{ id: "one", result: {} }], padding: "x".repeat(3 * 1024 * 1024) }), 413);
+  assert.equal(upstream, 1);
+  assert.equal(execution, 0);
+  const direct = await handleFinalModelTest(finalTestRequest('{"clientTools":true}'), () => { execution++; });
+  assert.equal(direct.status, 400);
+  assert.equal(execution, 0);
+});
+
+test("one mixed provider round allows more than ten handoffs and retains all traces on failure", async () => {
+  const calls = [
+    { name: "fetch_document", args: { url: "https://nuwebkit.models.numerus.app/common/doc/reference.md" } },
+    ...Array.from({ length: 6 }, (_, index) => ({ name: "run_rpl", args: { command: `get X${index}` } })),
+    { name: "test_model", args: { project: "p", main: "m", patch: "a", turtle: "t" } },
+    { name: "fetch_document", args: { url: "https://nuwebkit.models.numerus.app/common/doc/reference.md" } },
+    ...Array.from({ length: 6 }, (_, index) => ({ name: "run_rpl", args: { command: `get Y${index}` } })),
+    { name: "test_model_browser", args: {} }
+  ];
+  let upstream = 0, documentCalls = 0, nodeExecutions = 0;
+  const opts = { provider: "github", config: workerEnv,
+    fetchImpl: async (url, options) => {
+      assert.equal(url, workerEnv.GH_URL);
+      upstream++;
+      if (upstream === 1) return Response.json({ choices: [{ message: { role: "assistant", tool_calls: calls.map((call, index) => ({
+        id: `c${index}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) }
+      })) } }] });
+      const messages = JSON.parse(options.body).messages;
+      assert.deepEqual(messages.slice(1).map(message => message.tool_call_id), calls.map((_, index) => `c${index}`));
+      return Response.json({ error: { message: "provider failed" } }, { status: 503 });
+    },
+    documentFetchImpl: async () => { documentCalls++; return new Response("Reference", { headers: { "content-type": "text/plain" } }); },
+    modelTest: () => { nodeExecutions++; }, browserModelTest: () => { nodeExecutions++; }, rplCommand: () => { nodeExecutions++; }
+  };
+  const send = async input => {
+    const response = await proxyProviderRequest({ ...opts, body: JSON.stringify(input) });
+    return { status: response.status, data: JSON.parse(response.body) };
+  };
+  let response = await send({ clientTools: true, enableLocalModelTests: true, enableBrowserModelTests: true,
+    rplSession: "browser-session", messages: [],
+    tools: [...new Set(calls.map(call => call.name))].map(name => ({ type: "function", function: { name } })) });
+  let handoffs = 0;
+  while (response.data.clientToolCalls) {
+    const [call] = response.data.clientToolCalls;
+    assert.equal(response.data.continuation.round, 0);
+    handoffs++;
+    response = await send({ clientTools: true, continuation: response.data.continuation,
+      clientToolResults: [{ id: call.id, result: { status: "completed", call: call.id } }] });
+  }
+  assert.equal(handoffs, 14);
+  assert.equal(response.status, 503);
+  assert.match(response.data.error, /provider failed/);
+  assert.deepEqual(response.data.toolCalls.map(call => call.name), calls.map(call => call.name));
+  assert.equal(response.data.toolCalls[1].result.call, "c1");
+  assert.equal(response.data.toolCalls.at(-1).result.call, `c${calls.length - 1}`);
+  assert.equal(documentCalls, 2);
+  assert.equal(nodeExecutions, 0);
+  assert.equal(upstream, 2);
+});
+
+test("ten provider rounds are counted across RPL handoffs and an eleventh tool is rejected", async () => {
+  const requests = [];
+  const opts = { provider: "github", config: workerEnv, fetchImpl: async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    const id = `c${requests.length}`;
+    return Response.json({ choices: [{ message: { role: "assistant", tool_calls: [
+      { id, type: "function", function: { name: "run_rpl", arguments: '{"command":"get XTM"}' } }
+    ] } }] });
+  }, rplCommand: () => { throw new Error("Node executor must not run"); } };
+  const send = async input => {
+    const response = await proxyProviderRequest({ ...opts, body: JSON.stringify(input) });
+    return { status: response.status, data: JSON.parse(response.body) };
+  };
+  let response = await send({ clientTools: true, rplSession: "browser-session", messages: [],
+    tools: [{ type: "function", function: { name: "run_rpl" } }] });
+  for (let round = 0; round < 10; round++) {
+    assert.equal(response.data.continuation.round, round);
+    assert.equal(response.data.clientToolCalls[0].id, `c${round + 1}`);
+    response = await send({ clientTools: true, continuation: response.data.continuation,
+      clientToolResults: [{ id: `c${round + 1}`, result: { response: `${round}` } }] });
+  }
+  assert.equal(response.status, 502);
+  assert.match(response.data.error, /tool-call limit/);
+  assert.equal(response.data.toolLimitReached, true);
+  assert.equal(response.data.toolCalls.length, 10);
+  assert.deepEqual(response.data.toolCalls.map(call => call.result.response), Array.from({ length: 10 }, (_, i) => `${i}`));
+  assert.equal(requests.length, 11);
+  assert.equal(requests[10].tool_choice, "none");
+});
+
+test("browser handoffs preserve results on upstream errors and enforce experiment success", async () => {
+  for (const scenario of ["upstream-error", "empty-experiment", "completed"]) {
+    let count = 0;
+    const tool = { name: "test_model_browser", parameters: { type: "object" } };
+    const options = { provider: "github", config: workerEnv, fetchImpl: async () => {
+      count++;
+      if (count === 1) return Response.json({ choices: [{ message: { tool_calls: [
+        { id: "call", type: "function", function: { name: tool.name, arguments: "{}" } }
+      ] } }] });
+      return scenario === "upstream-error" ? Response.json({ error: { message: "provider failed" } }, { status: 503 })
+        : Response.json({ choices: [{ message: { content: "done" } }] });
+    } };
+    const first = await proxyProviderRequest({ ...options, body: JSON.stringify({ clientTools: true,
+      enableLocalModelTests: true, enableBrowserModelTests: true, requireBrowserExperiment: true,
+      messages: [], tools: [{ type: "function", function: tool }] }) });
+    const response = await proxyProviderRequest({ ...options, body: JSON.stringify({ clientTools: true,
+      continuation: JSON.parse(first.body).continuation,
+      clientToolResults: [{ id: "call", result: { status: "completed",
+        experiments: scenario === "completed" ? [{ snapshots: [{}] }] : [] } }] }) });
+    const data = JSON.parse(response.body);
+    assert.equal(response.status, scenario === "completed" ? 200 : scenario === "upstream-error" ? 503 : 502);
+    assert.equal(data.toolCalls[0].result.status, "completed");
+    if (scenario === "completed") assert.equal(data.text, "done");
+    else assert.match(data.error, scenario === "upstream-error" ? /provider failed/ : /experiment did not complete/);
+  }
+});
+
+test("Worker accepts browser tools without Node executors and enforces per-tool and round limits", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    const number = requests.length;
+    return Response.json(number <= 10
+      ? { choices: [{ message: { role: "assistant", tool_calls: [
+        { id: `c${number}`, type: "function", function: { name: "test_model", arguments: "{}" } }
+      ] } }] }
+      : { choices: [{ message: { content: "final" } }] });
+  };
+  const send = async input => {
+    const response = await worker.fetch(new Request("https://proxy.example/api/ghprompt", {
+      method: "POST", body: JSON.stringify(input)
+    }), workerEnv);
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    let response = await send({ clientTools: true, enableLocalModelTests: true, messages: [],
+      tools: [{ type: "function", function: { name: "test_model" } }] });
+    for (let i = 0; i < 4; i++) {
+      assert.equal(response.status, 200);
+      assert.equal(response.data.clientToolCalls[0].id, `c${i + 1}`);
+      response = await send({ clientTools: true, continuation: response.data.continuation,
+        clientToolResults: [{ id: `c${i + 1}`, result: { status: "completed" } }] });
+    }
+    assert.equal(response.data.text, "final");
+    assert.equal(response.data.toolLimitReached, true);
+    assert.equal(response.data.toolCalls.length, 10);
+    assert.match(response.data.toolCalls[4].result.error, /limit exceeded/);
+    assert.equal(requests.length, 11);
+    assert.equal(requests[10].tool_choice, "none");
+    assert.ok(requests.every(body => !("clientTools" in body) && !("clientToolResults" in body)));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("RPL calls require an authorized session and never expose its token to providers", async () => {
   for (const provider of ["gemini", "github"]) {
     const gemini = provider === "gemini";

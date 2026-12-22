@@ -49,48 +49,23 @@ For `test_model` and `test_model_browser`, the trace includes, when all four cod
 
 For testing, Studio's optional **Require a tool call** checkbox adds `requireToolCall: true` to the request. The proxy asks the provider to require a function call on the first response only, then restores the original tool-selection setting for subsequent responses. For Gemini, it also temporarily removes the JSON response format during the forced call and restores it afterwards, because Gemini rejects that combination. Providers or models that do not support this mode return an error.
 
-### Local model smoke tests
+### Browser-executed model tools
 
-Studio's **Allow local model tests** option exposes `test_model` to the AI for that request. Only the Node server accepts the opt-in, and only from a loopback client with the exact Studio origin `http://localhost:3210`; the Worker and other origins cannot run models. If necessary, set `MODEL_TEST_ORIGIN` to the exact trusted local Studio origin before starting the proxy; only localhost, 127.0.0.1, and ::1 origins are accepted. The browser sends complete model code to the local proxy; tool results are returned to the AI provider. The metadata-only browser log does not store code or results.
+Studio can execute `test_model`, `test_model_browser`, and `run_rpl` in the user's browser. Neither the Worker nor the Node proxy runs Docker for requests using browser handoff; documentation tools continue on the proxy. The browser handles final-draft smoke tests and RPL state as well. Reloading the page cannot restore an in-memory RPL session. Results and model code sent to the proxy may also be sent to the configured AI provider. A completed test is not a correctness verdict.
 
-Enable **Require model test** for requests that must execute a test. It sends `requireModelTest: true`, which requires local testing to be enabled and `test_model` to be declared. The proxy forces that named function on the first response (Gemini `ANY` with `allowedFunctionNames`, or OpenAI-compatible named `tool_choice`), then restores the original settings, including Gemini's JSON response format. Text-only and documentation-only first responses are rejected; a documentation call cannot satisfy this requirement. Studio also rejects missing test traces before accepting output, including from older proxies. Rejection preserves previous code and documentation. A required call may still report a failed or unavailable test; it does not guarantee a pass, final-code identity, or truthful interpretation by the AI. Existing result and exact-draft warnings still apply. The checkbox stays selected for subsequent sends until cleared; turning off local testing clears it. Requests without this option keep existing behavior.
+The client sends its normal provider-shaped request with `clientTools: true`, the existing opt-ins (`enableLocalModelTests`, `enableBrowserModelTests`, and/or `rplSession`) and declared tools. When browser execution is needed, the proxy returns HTTP 200:
 
-Install and start Docker Desktop. From this repository, build the local image (adjust the NuWebKit path if needed):
-
-```bash
-PATH="$HOME/.docker/bin:$PATH" docker build --build-context nuwebkit=../numerus-nuwebkit/public/common -f docker/model-test.Dockerfile -t nuwebkit-model-test:local .
+```json
+{"clientToolCalls":[{"id":"call-id","name":"test_model","arguments":{}}],"continuation":{},"toolCalls":[]}
 ```
 
-Rebuild when the NuWebKit runtime or runner changes. `DOCKER_BIN` may specify the Docker executable; otherwise the proxy uses `~/.docker/bin/docker` when present, then `docker` on PATH. Restart the local proxy and reload Studio after installing changes. The test container has no network or host mounts, runs as a non-root user with a read-only filesystem, a limited temporary filesystem, dropped capabilities, and CPU, memory, process, output, and 15-second execution limits. At most one test runs at a time; the proxy removes the container after execution or timeout.
+Treat `continuation` as opaque. Execute the calls sequentially, then POST to the **same provider endpoint** with `{"clientTools":true,"continuation":<continuation>,"clientToolResults":[{"id":"call-id","result":{...}}]}`. Do not send `responseFormat` or other original settings on this request. Repeat until the response contains final `text` or an `error`. Handoffs currently contain one call; native tool IDs and Gemini thought signatures are retained, and documentation calls run in their original order. Initial requests and continuations are each limited to 2 MiB, each result to 256 KiB, and the complete continuation request to 2 MiB + 256 KiB + 4096 bytes. Invalid IDs, malformed state, oversized results, and provider mismatches are rejected. Up to ten **provider tool rounds**, four smoke tests, two browser experiments, and twelve RPL commands are allowed per logical request. Multiple browser calls in one provider round produce separate handoffs, so the handoff count can exceed ten; these per-tool caps permit at most 18 handoffs for an unmodified continuation.
 
-The tool initializes supported cell/agent models with default input values, then runs 1–10 steps (default 5), reporting color counts and changes, agent counts and movement, and display values. It does not exercise browser UI, custom user interactions, or every possible project configuration. A completed test is not a correctness verdict; unsupported models and runtime errors are reported.
+`requireModelTest`, `requireBrowserExperiment`, and `requireRplCall` retain their existing opt-in and first-call requirements. In particular, a required browser experiment must report at least one experiment with snapshots before final output is accepted. These checks do not prove that the claimed test ran or that it tested the final draft.
 
-When local model tests are enabled, Studio also sends each complete generated code draft directly to the Node-only `/api/test-model` endpoint for an independent smoke test. This endpoint uses the same loopback and exact-origin restrictions, input limit, container isolation, and concurrency limit as `test_model`. Studio retains recent results in the current conversation and includes bounded evidence in follow-up requests to the AI provider. The user may also prepare a follow-up containing a failure and the exact draft. A final-draft test is separate from the AI's four-test request limit.
+**Trust boundary:** Continuations and browser results are unsigned and client-controlled, not proof of remote trusted execution. The proxy keeps no session state or signing secret. Browser results never authorize server-side model execution; they are returned as provider tool results and traces. As with ordinary provider histories, a client can fabricate them. Do not use this protocol as an authorization or attestation mechanism.
 
-Snapshots include `centerAgents` and `centerColor` for the middle cell of an odd-sized Cartesian grid, or `null` when unavailable, plus `initialAgentsRemaining` by object identity. On a step error, completed snapshots are retained while the smoke status remains an error.
-
-### Persistent browser RPL sessions
-
-Studio can start a persistent RPL session using its displayed generated draft, or the Studio editor when no generated draft is displayed. Studio sends the four code sections directly to the local Node proxy; the AI supplies commands, not model source. The browser runtime enables `rcport` in its private Project copy. Its other support restrictions and Docker isolation are the same as the browser experiments below. A session is available only after the user starts it, and only to loopback requests with the configured exact Studio origin. A random session identifier is kept out of provider requests.
-
-The `run_rpl` tool sends command streams to the existing interpreter. Commands are serialized and share model state across calls. Responses and commands are returned in the tool trace, including on later provider errors. A browser execution error or timeout closes the session; incomplete commands can time out. There is one session per local proxy, with five minutes of inactivity and fifteen minutes maximum lifetime; containers are removed on close or expiration. Starting a session does not depend on the independent smoke test.
-
-Build the browser image as described below, then restart the local proxy and reload Studio after saving any work and conversations. Changes to the browser runner or NuWebKit runtime require rebuilding the browser image. Sessions cannot be restored after a page reload or proxy restart. Chromium's own sandbox is disabled inside Docker; Docker is the isolation boundary.
-
-### One-shot browser experiments
-
-Studio's **Require browser experiment** sends `requireBrowserExperiment: true`. It requires both local test permissions and a declared `test_model_browser` tool, and cannot be combined with `requireModelTest`. The proxy forces that named tool on the first response, restoring normal tool selection and Gemini's response format afterwards. A missing call, failed test, or completed result without experiment observations rejects the final report; the response retains tool evidence. Studio also checks the trace before accepting new code, documentation or provider history, preserving previous output when rejected. The requirement guarantees a completed experiment, not final-draft identity, coverage of every requested input, chart rendering or truthful interpretation by the AI.
-
-The **Allow browser experiments** setting is checked by default and exposes `test_model_browser` to the AI when **Allow local model tests** is also enabled. It uses the same local-only authorization, input size limit, and single-test concurrency guard as the smoke tester. The AI can request up to two browser tests per response, each with up to three experiments of 0–10 steps. Each experiment restores input defaults, applies its slider/toggle overrides, initializes, and records actual input values and the first series of requested line charts. Chart values are rounded to three decimal places. Network and hex models, RAM, uploads, autoPreset, autorun, batch and disconnected configurations are not yet supported; chart rendering is not verified. The runtime copy enables the remote API, so its Project configuration is not byte-identical to the supplied draft.
-
-Build both images from this repository, adjusting the NuWebKit path if needed:
-
-```bash
-docker build -f docker/browser-base.Dockerfile -t nuwebkit-browser-base:local .
-docker build --build-context nuwebkit=../numerus-nuwebkit -f docker/browser-test.Dockerfile -t nuwebkit-browser-test:local .
-```
-
-Rebuild the second image after changing the NuWebKit runtime or browser runner. The browser container has no external network or host mounts, uses a non-root user and a read-only filesystem, drops capabilities, and has CPU, memory, process, output, and 60-second limits. Chromium's own sandbox is disabled inside this constrained Docker container; do not treat it as a separate security boundary. Restart the local proxy and reload Studio to use changes; save any unsaved Studio work and conversations first.
+Legacy clients that omit `clientTools` retain the Node-only Docker execution and loopback/exact-origin checks. Their optional images can still be built with `docker/model-test.Dockerfile`, `docker/browser-base.Dockerfile`, and `docker/browser-test.Dockerfile`; they are not required for Worker deployment or browser handoff. `MODEL_TEST_ORIGIN` and `DOCKER_BIN` apply only to that legacy Node mode.
 
 ## Runtime Requirement
 
@@ -189,7 +164,7 @@ The local machine needs all of the following before the Node helper can run clea
 
 ## Cloudflare Worker
 
-The Worker adapter uses the same API route contract as Node for `POST` endpoints. Static file serving is not supported in the Worker — it handles API routes only.
+The Worker adapter uses the same API route contract as Node for `POST` endpoints. Browser handoffs need no Docker, Node executors, signing secret, or server session storage. Host Studio and its browser runner separately: the Worker does not serve static files.
 
 Before using the Worker on a machine, run `npx wrangler login` once so Wrangler can authenticate with Cloudflare. The committed files intentionally stay generic; Cloudflare names, routes, account IDs, and zone details live in the untracked `.worker.local.env` file.
 
@@ -223,7 +198,7 @@ npx wrangler secret put DEEPSEEK_API_KEY -e production
 ### Run Worker locally (emulated)
 
 ```bash
-npm run worker:dev
+bash scripts/worker.sh dev
 ```
 
 Wrangler runs the Worker on `http://127.0.0.1:8787` using a local runtime emulation layer. The script reads `.env` for API credentials and `.worker.local.env` for Cloudflare-specific names/routes.

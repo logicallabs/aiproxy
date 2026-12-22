@@ -120,6 +120,15 @@ function prepareRequestBody(provider, rawBody) {
     return { body: rawBody, payload };
   }
 
+  const hasClientTools = Object.prototype.hasOwnProperty.call(payload, "clientTools");
+  if (hasClientTools && typeof payload.clientTools !== "boolean") {
+    return { error: "clientTools must be a boolean." };
+  }
+  const clientTools = payload.clientTools === true;
+  delete payload.clientTools;
+  if ("continuation" in payload || "clientToolResults" in payload) {
+    return { error: "Unexpected continuation or clientToolResults." };
+  }
   const hasResponseFormat = Object.prototype.hasOwnProperty.call(payload, "responseFormat");
   const hasRequireToolCall = Object.prototype.hasOwnProperty.call(payload, "requireToolCall");
   const hasRequireModelTest = Object.prototype.hasOwnProperty.call(payload, "requireModelTest");
@@ -128,7 +137,7 @@ function prepareRequestBody(provider, rawBody) {
   const hasBrowserTest = Object.prototype.hasOwnProperty.call(payload, "enableBrowserModelTests");
   const hasRplSession = Object.prototype.hasOwnProperty.call(payload, "rplSession");
   const hasRequireRpl = Object.prototype.hasOwnProperty.call(payload, "requireRplCall");
-  if (!hasResponseFormat && !hasRequireToolCall && !hasRequireModelTest && !hasRequireBrowserTest && !hasModelTest && !hasBrowserTest && !hasRplSession && !hasRequireRpl) return { body: rawBody, payload };
+  if (!hasClientTools && !hasResponseFormat && !hasRequireToolCall && !hasRequireModelTest && !hasRequireBrowserTest && !hasModelTest && !hasBrowserTest && !hasRplSession && !hasRequireRpl) return { body: rawBody, payload };
 
   const rplSession = payload.rplSession;
   delete payload.rplSession;
@@ -256,7 +265,7 @@ function prepareRequestBody(provider, rawBody) {
 
   return {
     body: JSON.stringify(payload), payload, requiredToolCall, requiredTestTool, requiredBrowserExperiment, originalToolChoice, hadToolChoice,
-    originalGenerationConfig, hadGenerationConfig, enableLocalModelTests, enableBrowserModelTests, rplSession
+    originalGenerationConfig, hadGenerationConfig, enableLocalModelTests, enableBrowserModelTests, rplSession, clientTools
   };
 }
 
@@ -356,6 +365,222 @@ function validateProviderConfig(providerConfig) {
   return null;
 }
 
+const MAX_CONTINUATION_BYTES = 2 * 1024 * 1024;
+const MAX_CLIENT_RESULT_BYTES = 256 * 1024;
+const MAX_CLIENT_REQUEST_BYTES = MAX_CONTINUATION_BYTES + MAX_CLIENT_RESULT_BYTES + 4096;
+const CLIENT_TOOL_LIMITS = { test_model: 4, test_model_browser: 2, run_rpl: 12 };
+const jsonBytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function clientRound(provider, payload, data, round) {
+  const assistant = provider === "gemini" ? data?.candidates?.[0]?.content : data?.choices?.[0]?.message;
+  const rawCalls = provider === "gemini" ? assistant?.parts?.filter(part => part.functionCall) : assistant?.tool_calls;
+  if (!rawCalls?.length) return null;
+  if (!Array.isArray(rawCalls) || rawCalls.length > 100) throw new Error("Too many tool calls in a provider response.");
+  if (!Array.isArray(payload.tools) || !Array.isArray(provider === "gemini" ? payload.contents : payload.messages)) {
+    throw new Error("Provider returned a tool call without a valid tool-enabled conversation.");
+  }
+  const ids = new Set();
+  const calls = rawCalls.map((raw, index) => {
+    const fn = provider === "gemini" ? raw.functionCall : raw.function;
+    const id = provider === "gemini" ? (fn?.id ?? `client-${round}-${index}`) : raw.id;
+    const name = fn?.name;
+    if (typeof id !== "string" || !id || ids.has(id) || typeof name !== "string"
+        || (provider !== "gemini" && raw.type !== "function")) throw new Error("Provider returned an invalid tool call.");
+    ids.add(id);
+    if (!payload.tools.some(tool => provider === "gemini"
+      ? tool?.functionDeclarations?.some(declaration => declaration.name === name)
+      : tool?.type === "function" && tool.function?.name === name)) {
+      throw new Error(`Undeclared tool requested: ${name}`);
+    }
+    let args;
+    try { args = provider === "gemini" ? (fn.args ?? {}) : JSON.parse(fn.arguments); }
+    catch { throw new Error(`Invalid JSON arguments for ${name}.`); }
+    if (!isObject(args)) throw new Error(`Invalid arguments for ${name}.`);
+    return { id, name, arguments: args, ...(provider === "gemini" && fn.id !== undefined ? { nativeId: fn.id } : {}) };
+  });
+  return { assistant, calls, responses: [], index: 0 };
+}
+
+function validClientState(state, provider) {
+  if (!isObject(state) || state.version !== 1 || state.provider !== provider
+      || Object.keys(state).some(key => !["version", "provider", "payload", "round", "trace", "settings", "counts", "pending"].includes(key))
+      || !isObject(state.payload) || !Array.isArray(state.payload.tools)
+      || !Array.isArray(provider === "gemini" ? state.payload.contents : state.payload.messages)
+      || !isObject(state.settings) || !Array.isArray(state.trace) || state.trace.length > 1000
+      || !Number.isInteger(state.round) || state.round < 0 || state.round >= MAX_TOOL_ROUNDS
+      || !isObject(state.counts) || !Object.keys(CLIENT_TOOL_LIMITS).every(name =>
+        Number.isInteger(state.counts[name]) && state.counts[name] >= 0 && state.counts[name] <= CLIENT_TOOL_LIMITS[name])
+      || !isObject(state.pending) || !isObject(state.pending.assistant) || !Array.isArray(state.pending.calls)
+      || !Array.isArray(state.pending.responses) || !Number.isInteger(state.pending.index)
+      || state.pending.index < 0 || state.pending.index >= state.pending.calls.length
+      || state.pending.responses.length !== state.pending.index || state.pending.calls.length > 100
+      || state.trace.some(trace => !isObject(trace) || !isObject(trace.result))) return false;
+  if (Object.keys(state.settings).some(key => !["requiredToolCall", "requiredTestTool", "requiredBrowserExperiment",
+    "originalToolChoice", "hadToolChoice", "originalGenerationConfig", "hadGenerationConfig",
+    "enableLocalModelTests", "enableBrowserModelTests", "rplSession"].includes(key))
+      || Object.keys(state.counts).some(key => !Object.hasOwn(CLIENT_TOOL_LIMITS, key))) return false;
+  if (["clientTools", "continuation", "clientToolResults", "enableLocalModelTests", "enableBrowserModelTests",
+    "rplSession", "requireRplCall", "requireModelTest", "requireBrowserExperiment", "requireToolCall", "responseFormat"]
+    .some(key => Object.hasOwn(state.payload, key))) return false;
+  for (const key of ["requiredToolCall", "requiredBrowserExperiment", "hadToolChoice", "hadGenerationConfig",
+    "enableLocalModelTests", "enableBrowserModelTests"]) {
+    if (state.settings[key] !== undefined && typeof state.settings[key] !== "boolean") return false;
+  }
+  if (state.settings.requiredTestTool !== undefined && !Object.hasOwn(CLIENT_TOOL_LIMITS, state.settings.requiredTestTool)) return false;
+  if (state.settings.rplSession !== undefined && (typeof state.settings.rplSession !== "string"
+      || !state.settings.rplSession || state.settings.rplSession.length > 128)) return false;
+  try {
+    const data = provider === "gemini" ? { candidates: [{ content: state.pending.assistant }] }
+      : { choices: [{ message: state.pending.assistant }] };
+    const reconstructed = clientRound(provider, state.payload, data, state.round);
+    if (!reconstructed || JSON.stringify(reconstructed.calls) !== JSON.stringify(state.pending.calls)) return false;
+  } catch { return false; }
+  const ids = new Set();
+  for (const call of state.pending.calls) {
+    if (!isObject(call) || typeof call.id !== "string" || !call.id || ids.has(call.id)
+        || typeof call.name !== "string" || !isObject(call.arguments)
+        || (call.nativeId !== undefined && typeof call.nativeId !== "string")
+        || !state.payload.tools.some(tool => provider === "gemini"
+          ? tool?.functionDeclarations?.some(fn => fn.name === call.name)
+          : tool?.type === "function" && tool.function?.name === call.name)) return false;
+    ids.add(call.id);
+  }
+  const name = state.pending.calls[state.pending.index].name;
+  return Object.hasOwn(CLIENT_TOOL_LIMITS, name) && state.counts[name] > 0
+    && Boolean(name === "test_model" ? state.settings.enableLocalModelTests
+      : name === "test_model_browser" ? state.settings.enableBrowserModelTests : state.settings.rplSession);
+}
+
+async function proxyClientTools({ provider, providerConfig, config, fetchImpl, documentFetchImpl, prepared, incoming }) {
+  let state;
+  if (incoming) {
+    if (Object.keys(incoming).some(key => !["clientTools", "continuation", "clientToolResults"].includes(key))
+        || !isObject(incoming.continuation) || jsonBytes(incoming.continuation) > MAX_CONTINUATION_BYTES
+        || !validClientState(incoming.continuation, provider)
+        || !Array.isArray(incoming.clientToolResults) || incoming.clientToolResults.length !== 1) {
+      return toJsonResponse(400, { error: "Invalid or oversized client tool continuation." });
+    }
+    state = incoming.continuation;
+    const result = incoming.clientToolResults[0];
+    if (!isObject(result) || Object.keys(result).some(key => !["id", "result"].includes(key))
+        || result.id !== state.pending.calls[state.pending.index].id || !isObject(result.result)
+        || jsonBytes(result.result) > MAX_CLIENT_RESULT_BYTES) {
+      return toJsonResponse(400, { error: "Invalid or oversized client tool result." });
+    }
+  } else {
+    state = {
+      version: 1, provider, payload: prepared.payload, round: 0, trace: [],
+      settings: {
+        requiredToolCall: prepared.requiredToolCall, requiredTestTool: prepared.requiredTestTool,
+        requiredBrowserExperiment: prepared.requiredBrowserExperiment,
+        originalToolChoice: prepared.originalToolChoice, hadToolChoice: prepared.hadToolChoice,
+        originalGenerationConfig: prepared.originalGenerationConfig, hadGenerationConfig: prepared.hadGenerationConfig,
+        enableLocalModelTests: prepared.enableLocalModelTests, enableBrowserModelTests: prepared.enableBrowserModelTests,
+        rplSession: prepared.rplSession
+      },
+      counts: { test_model: 0, test_model_browser: 0, run_rpl: 0 }
+    };
+  }
+  const { payload, settings, trace } = state;
+  const cache = new Map();
+  const withTrace = result => ({ ...result, toolCalls: trace, ...(state.toolLimitReached ? { toolLimitReached: true } : {}) });
+  const record = async (call, result, executed = false) => {
+    trace.push(call.name === "test_model" || call.name === "test_model_browser"
+      ? await modelTestTrace(call.name, call.arguments, result, executed)
+      : { name: call.name, ...(call.name === "run_rpl" ? { command: call.arguments.command } : {}), result: traceResult(result) });
+    state.pending.responses.push(provider === "gemini"
+      ? { functionResponse: { name: call.name, response: result, ...(call.nativeId !== undefined ? { id: call.nativeId } : {}) } }
+      : { role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
+    state.pending.index++;
+  };
+  try {
+    if (incoming) await record(state.pending.calls[state.pending.index], incoming.clientToolResults[0].result, true);
+    for (;;) {
+      if (state.pending) {
+        while (state.pending.index < state.pending.calls.length) {
+          const call = state.pending.calls[state.pending.index];
+          if (Object.hasOwn(CLIENT_TOOL_LIMITS, call.name)) {
+            const enabled = call.name === "test_model" ? settings.enableLocalModelTests
+              : call.name === "test_model_browser" ? settings.enableBrowserModelTests : settings.rplSession;
+            let error;
+            if (!enabled) error = call.name === "test_model" ? "Local model testing is not enabled for this request."
+              : call.name === "test_model_browser" ? "Browser model testing is not enabled for this request."
+                : "RPL session is not enabled for this request.";
+            else if (state.counts[call.name] >= CLIENT_TOOL_LIMITS[call.name]) {
+              error = call.name === "test_model" ? "Local model test limit exceeded (4 tests per request)."
+                : call.name === "test_model_browser" ? "Browser model test limit exceeded (2 tests per request)."
+                  : "RPL command limit exceeded (12 per request).";
+            }
+            if (error) { await record(call, { error }); continue; }
+            state.counts[call.name]++;
+            if (jsonBytes(state) > MAX_CONTINUATION_BYTES) {
+              return toJsonResponse(502, withTrace({ error: "Client tool continuation exceeds the size limit." }));
+            }
+            return toJsonResponse(200, { clientToolCalls: [{ id: call.id, name: call.name, arguments: call.arguments }],
+              continuation: state, toolCalls: trace });
+          }
+          const result = await executeDocumentTool(call.name, call.arguments, documentFetchImpl, cache);
+          await record(call, result);
+        }
+        if (provider === "gemini") payload.contents.push(state.pending.assistant, { role: "user", parts: state.pending.responses });
+        else payload.messages.push(state.pending.assistant, ...state.pending.responses);
+        delete state.pending;
+        if (state.round === 0 && settings.requiredToolCall) {
+          const choiceKey = provider === "gemini" ? "toolConfig" : "tool_choice";
+          if (settings.hadToolChoice) payload[choiceKey] = settings.originalToolChoice;
+          else delete payload[choiceKey];
+          if (provider === "gemini") {
+            if (settings.hadGenerationConfig) payload.generationConfig = settings.originalGenerationConfig;
+            else delete payload.generationConfig;
+          }
+        }
+        if (state.round === MAX_TOOL_ROUNDS - 1) {
+          state.toolLimitReached = true;
+          if (provider === "gemini") {
+            payload.contents.at(-1).parts.push({ text: TOOL_LIMIT_INSTRUCTION });
+            payload.toolConfig = { ...payload.toolConfig, functionCallingConfig: { mode: "NONE" } };
+          } else {
+            payload.messages.push({ role: "user", content: TOOL_LIMIT_INSTRUCTION });
+            payload.tool_choice = "none";
+          }
+        }
+        state.round++;
+      }
+      const response = await fetchImpl(providerConfig.upstreamUrl, {
+        method: "POST", headers: providerConfig.buildHeaders(providerConfig.token), body: JSON.stringify(payload),
+        signal: createTimeoutSignal(config.UPSTREAM_TIMEOUT_MS)
+      });
+      const data = await parseUpstreamJson(response);
+      if (!response.ok) return toJsonResponse(response.status, withTrace({ error: data?.error?.message || `Upstream API error (HTTP ${response.status})` }));
+      const round = clientRound(provider, payload, data, state.round);
+      if (state.round === 0 && settings.requiredTestTool && !round?.calls.some(call => call.name === settings.requiredTestTool)) {
+        const rejected = settings.requiredTestTool === "run_rpl" ? "Response rejected." : "Test report rejected.";
+        return toJsonResponse(502, withTrace({ error: `Provider did not call the required ${settings.requiredTestTool} tool. ${rejected}` }));
+      }
+      if (!round) {
+        if (settings.requiredBrowserExperiment && !trace.some(call => call.name === "test_model_browser"
+            && call.result?.status === "completed" && Array.isArray(call.result.experiments) && call.result.experiments.length > 0
+            && call.result.experiments.every(experiment => Array.isArray(experiment?.snapshots) && experiment.snapshots.length > 0))) {
+          return toJsonResponse(502, withTrace({ error: "Required browser experiment did not complete successfully. Test report rejected; see tool results." }));
+        }
+        if (state.round === 0 && settings.requiredToolCall) return toJsonResponse(502, withTrace({ error: "Provider did not make the required tool call." }));
+        const text = state.round === 0 ? providerConfig.extractText(data) : provider === "gemini"
+          ? data?.candidates?.[0]?.content?.parts?.filter(part => !part.thought && typeof part.text === "string").map(part => part.text).join("")
+          : data?.choices?.[0]?.message?.content;
+        if (typeof text !== "string" || !text.trim()) return toJsonResponse(502, withTrace({ error: "Provider returned no final text after tool calls." }));
+        return toJsonResponse(200, withTrace({ text }));
+      }
+      if (state.round >= MAX_TOOL_ROUNDS) return toJsonResponse(502, withTrace({ error: "Provider requested another tool after the tool-call limit was reached." }));
+      state.pending = round;
+    }
+  } catch (error) {
+    return toJsonResponse(isTimeoutError(error) ? 504 : 502, withTrace({
+      error: isTimeoutError(error) ? `Upstream request timed out after ${config.UPSTREAM_TIMEOUT_MS} ms.` : error?.message || "Upstream request failed."
+    }));
+  }
+}
+
 async function proxyProviderRequest({ provider, body, config, fetchImpl = fetch, documentFetchImpl = fetch, modelTest, browserModelTest, rplCommand }) {
   const providerConfig = getProviderConfig(provider, config);
   const validationError = validateProviderConfig(providerConfig);
@@ -363,9 +588,26 @@ async function proxyProviderRequest({ provider, body, config, fetchImpl = fetch,
     return validationError;
   }
 
+  let incoming;
+  try { incoming = JSON.parse(body); } catch { /* Preserve legacy pass-through. */ }
+  if (isObject(incoming) && (incoming.clientTools === true || "continuation" in incoming || "clientToolResults" in incoming)
+      && new TextEncoder().encode(body).length > MAX_CLIENT_REQUEST_BYTES) {
+    return toJsonResponse(413, { error: "Client tools request exceeds the size limit." });
+  }
+  if (isObject(incoming) && ("continuation" in incoming || "clientToolResults" in incoming)) {
+    if (incoming.clientTools !== true) return toJsonResponse(400, { error: "clientTools must be true for a continuation." });
+    return proxyClientTools({ provider, providerConfig, config, fetchImpl, documentFetchImpl, incoming });
+  }
   const preparedBody = prepareRequestBody(provider, body);
   if (preparedBody.error) {
     return toJsonResponse(400, { error: preparedBody.error });
+  }
+  if (preparedBody.clientTools) {
+    if (!isObject(preparedBody.payload)) return toJsonResponse(400, { error: "Invalid client tools request." });
+    if (new TextEncoder().encode(body).length > MAX_CONTINUATION_BYTES) {
+      return toJsonResponse(413, { error: "Client tools request exceeds the size limit." });
+    }
+    return proxyClientTools({ provider, providerConfig, config, fetchImpl, documentFetchImpl, prepared: preparedBody });
   }
   if (preparedBody.enableLocalModelTests && !modelTest) {
     return toJsonResponse(403, { error: "Local model testing is unavailable for this request." });
