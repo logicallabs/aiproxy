@@ -21,7 +21,7 @@ async function docker(args, options = {}) {
   return execFileAsync(executable, args, { env, timeout: 10000, maxBuffer: MAX_BYTES, ...options });
 }
 
-function startContainer(name, input) {
+function startContainer(name, input, timeoutMs, label) {
   return new Promise((resolve, reject) => {
     const { executable, env } = dockerConfig();
     const child = spawn(executable, ["start", "-a", "-i", name], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -35,8 +35,8 @@ function startContainer(name, input) {
     };
     const timer = setTimeout(() => {
       child.kill();
-      finish(new Error(`Model test exceeded ${TIMEOUT_MS / 1000} seconds.`));
-    }, TIMEOUT_MS);
+      finish(new Error(`${label} exceeded ${timeoutMs / 1000} seconds.`));
+    }, timeoutMs);
     const collect = (target, chunk) => {
       if (target === "stdout") stdout += chunk;
       else stderr += chunk;
@@ -62,24 +62,28 @@ function startContainer(name, input) {
   });
 }
 
-async function executeModelTest(input) {
+async function executeIsolatedTest(input, browser = false) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return { error: "Model test arguments must be an object." };
   const encoded = JSON.stringify(input);
   if (Buffer.byteLength(encoded) > MAX_BYTES) return { error: "Model test input exceeds 256 KiB." };
   if (running) return { error: "Another local model test is already running." };
   running = true;
   const name = `nuwebkit-test-${randomUUID()}`;
+  const timeoutMs = browser ? 60000 : TIMEOUT_MS;
+  const label = browser ? "Browser test" : "Model test";
   let result;
   let created = false;
   try {
     await docker([
       "create", "-i", "--name", name, "--network=none", "--read-only",
-      "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m", "--memory=256m", "--cpus=1",
-      "--pids-limit=64", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-      "--user=65534:65534", "--log-driver=none", "nuwebkit-model-test:local"
+      "--tmpfs", browser ? "/tmp:rw,nosuid,size=256m" : "/tmp:rw,noexec,nosuid,size=16m",
+      browser ? "--memory=1g" : "--memory=256m", "--cpus=1",
+      browser ? "--pids-limit=256" : "--pids-limit=64", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+      "--user=65534:65534", "--log-driver=none",
+      ...(browser ? ["--env", "HOME=/tmp", "nuwebkit-browser-test:local"] : ["nuwebkit-model-test:local"])
     ]);
     created = true;
-    result = await startContainer(name, input);
+    result = await startContainer(name, input, timeoutMs, label);
   } catch (error) {
     result = { error: `Local model test failed: ${error.message}` };
   } finally {
@@ -95,6 +99,9 @@ async function executeModelTest(input) {
   }
   return result;
 }
+
+const executeModelTest = input => executeIsolatedTest(input);
+const executeBrowserModelTest = input => executeIsolatedTest(input, true);
 
 function isAllowedModelTestRequest(req) {
   const origin = process.env.MODEL_TEST_ORIGIN || "http://localhost:3210";
@@ -131,4 +138,4 @@ async function handleFinalModelTest(req, executor = executeModelTest) {
   }
 }
 
-export { executeModelTest, isAllowedModelTestRequest, handleFinalModelTest };
+export { docker, dockerConfig, executeModelTest, executeBrowserModelTest, isAllowedModelTestRequest, handleFinalModelTest };

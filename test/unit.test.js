@@ -344,6 +344,137 @@ const documentationTools = [
   { name: "search_docs", parameters: { type: "object" } }
 ];
 
+test("RPL calls require an authorized session and never expose its token to providers", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const gemini = provider === "gemini";
+    const tool = { name: "run_rpl", parameters: { type: "object" } };
+    const body = gemini
+      ? { contents: [], tools: [{ functionDeclarations: [tool] }] }
+      : { messages: [], tools: [{ type: "function", function: tool }] };
+    const call = gemini
+      ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "run_rpl", args: { command: "get XTM" } } }] } }] }
+      : { choices: [{ message: { role: "assistant", tool_calls: [{ id: "1", type: "function", function: { name: "run_rpl", arguments: '{"command":"get XTM"}' } }] } }] };
+    const final = gemini ? { candidates: [{ content: { parts: [{ text: "done" }] } }] }
+      : { choices: [{ message: { content: "done" } }] };
+    let invocations = 0;
+    for (const [enabled, authorized] of [[false, true], [true, false], [true, true]]) {
+      const responses = [call, final], requests = [];
+      const result = await proxyProviderRequest({
+        provider, config: workerEnv, body: JSON.stringify({ ...body, ...(enabled ? { rplSession: "secret-session" } : {}) }),
+        rplCommand: authorized ? async (token, command) => {
+          invocations++;
+          assert.equal(token, "secret-session");
+          assert.equal(command, "get XTM");
+          return { status: "completed", command, response: "[\n0\n]\n" };
+        } : undefined,
+        fetchImpl: async (url, options) => {
+          requests.push(options.body);
+          return new Response(JSON.stringify(responses.shift()), { status: 200 });
+        }
+      });
+      if (enabled && !authorized) {
+        assert.equal(result.status, 403);
+        assert.equal(requests.length, 0);
+      } else {
+        assert.equal(result.status, 200);
+        assert.ok(requests.every(request => !request.includes("secret-session")));
+        const trace = JSON.parse(result.body).toolCalls[0];
+        assert.equal(trace.command, "get XTM");
+        if (enabled) assert.equal(trace.result.response, "[\n0\n]\n");
+        else assert.match(trace.result.error, /not enabled/);
+      }
+    }
+    assert.equal(invocations, 1);
+  }
+});
+
+test("RPL trace retains completed commands if a later call in the same response is invalid", async () => {
+  const result = await proxyProviderRequest({
+    provider: "gemini", config: workerEnv,
+    body: JSON.stringify({ contents: [], rplSession: "token", tools: [{ functionDeclarations: [{ name: "run_rpl" }] }] }),
+    rplCommand: async (token, command) => ({ status: "completed", command, response: "[\n0\n]\n" }),
+    fetchImpl: async () => new Response(JSON.stringify({
+      candidates: [{ content: { role: "model", parts: [
+        { functionCall: { name: "run_rpl", args: { command: "get XTM" } } },
+        { functionCall: { name: "not_declared", args: {} } }
+      ] } }]
+    }), { status: 200 })
+  });
+  assert.equal(result.status, 502);
+  const body = JSON.parse(result.body);
+  assert.match(body.error, /Undeclared tool/);
+  assert.equal(body.toolCalls[0].command, "get XTM");
+  assert.equal(body.toolCalls[0].result.response, "[\n0\n]\n");
+});
+
+test("Required RPL calls force only run_rpl for the first response and reject bypasses", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const gemini = provider === "gemini";
+    const tools = ["run_rpl", "search_docs"].map(name => ({ name, parameters: { type: "object" } }));
+    const body = {
+      rplSession: "token", requireRplCall: true,
+      ...(gemini ? {
+        contents: [], tools: [{ functionDeclarations: tools }],
+        toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+        generationConfig: { temperature: 0.1 }, responseFormat: { responseMimeType: "application/json" }
+      } : { messages: [], tools: tools.map(fn => ({ type: "function", function: fn })), tool_choice: "auto" })
+    };
+    const call = name => gemini
+      ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name, args: { command: "get XTM" } } }] } }] }
+      : { choices: [{ message: { role: "assistant", tool_calls: [
+        { id: "call", type: "function", function: { name, arguments: '{"command":"get XTM"}' } }
+      ] } }] };
+    const final = gemini ? { candidates: [{ content: { parts: [{ text: "Report" }] } }] }
+      : { choices: [{ message: { content: "Report" } }] };
+    for (const first of [call("run_rpl"), call("search_docs"), final]) {
+      const responses = [first, final], requests = [];
+      let executions = 0;
+      const response = await proxyProviderRequest({
+        provider, body: JSON.stringify(body), config: workerEnv,
+        rplCommand: async () => { executions++; return { error: "RPL session expired" }; },
+        fetchImpl: async (url, options) => {
+          requests.push(JSON.parse(options.body));
+          return new Response(JSON.stringify(responses.shift()), { status: 200 });
+        }
+      });
+      assert.equal(requests[0].requireRplCall, undefined);
+      assert.equal(requests[0].rplSession, undefined);
+      if (gemini) {
+        assert.deepEqual(requests[0].toolConfig.functionCallingConfig,
+          { mode: "ANY", allowedFunctionNames: ["run_rpl"] });
+        assert.deepEqual(requests[0].generationConfig, { temperature: 0.1 });
+      } else assert.deepEqual(requests[0].tool_choice, { type: "function", function: { name: "run_rpl" } });
+      const data = JSON.parse(response.body);
+      if (executions) {
+        assert.equal(response.status, 200);
+        assert.equal(data.toolCalls[0].result.error, "RPL session expired");
+        if (gemini) {
+          assert.deepEqual(requests[1].toolConfig, body.toolConfig);
+          assert.equal(requests[1].generationConfig.responseMimeType, "application/json");
+        } else assert.equal(requests[1].tool_choice, "auto");
+      } else {
+        assert.equal(response.status, 502);
+        assert.match(data.error, /required run_rpl.*rejected/i);
+        assert.deepEqual(data.toolCalls, []);
+      }
+    }
+    for (const invalid of [
+      { ...body, requireRplCall: "true" },
+      { ...body, rplSession: undefined },
+      { ...body, tools: [] },
+      { ...body, requireModelTest: true },
+      { ...body, requireBrowserExperiment: true }
+    ]) {
+      const response = await proxyProviderRequest({
+        provider, body: JSON.stringify(invalid), config: workerEnv, rplCommand: async () => ({}),
+        fetchImpl: async () => { throw new Error("Invalid requests must not reach the provider"); }
+      });
+      assert.equal(response.status, 400);
+      assert.match(JSON.parse(response.body).error, /requireRplCall/);
+    }
+  }
+});
+
 test("model testing requires opt-in and an authorized Node executor, and stays out of upstream payloads", async () => {
   for (const provider of ["gemini", "github"]) {
     const gemini = provider === "gemini";
@@ -379,6 +510,51 @@ test("model testing requires opt-in and an authorized Node executor, and stays o
         const trace = JSON.parse(result.body).toolCalls[0].result;
         if (enabled) assert.equal(trace.status, "completed");
         else assert.match(trace.error, /not enabled/);
+      }
+    }
+    assert.equal(invocations, 1);
+  }
+});
+
+test("browser experiments require opt-in and preserve exact-draft evidence", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const gemini = provider === "gemini";
+    const model = { project: "project", main: "main", patch: "patch", turtle: "turtle", outputs: [], experiments: [{ steps: 1 }] };
+    const tool = { name: "test_model_browser", parameters: { type: "object" } };
+    const body = gemini
+      ? { contents: [], tools: [{ functionDeclarations: [tool] }] }
+      : { messages: [], tools: [{ type: "function", function: tool }] };
+    const call = gemini
+      ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name: tool.name, args: model } }] } }] }
+      : { choices: [{ message: { role: "assistant", tool_calls: [{ id: "1", type: "function", function: { name: tool.name, arguments: JSON.stringify(model) } }] } }] };
+    const final = gemini ? { candidates: [{ content: { parts: [{ text: "done" }] } }] }
+      : { choices: [{ message: { content: "done" } }] };
+    let invocations = 0;
+    for (const [enabled, authorized] of [[false, true], [true, false], [true, true]]) {
+      const responses = [call, final], requests = [];
+      const response = await proxyProviderRequest({
+        provider, config: workerEnv, body: JSON.stringify({ ...body, enableBrowserModelTests: enabled }),
+        browserModelTest: authorized ? async args => { invocations++; assert.deepEqual(args, model); return { status: "completed", experiments: [] }; } : undefined,
+        fetchImpl: async (url, options) => {
+          requests.push(JSON.parse(options.body));
+          return new Response(JSON.stringify(responses.shift()), { status: 200 });
+        }
+      });
+      if (enabled && !authorized) {
+        assert.equal(response.status, 403);
+        assert.equal(requests.length, 0);
+      } else {
+        assert.equal(response.status, 200);
+        assert.ok(requests.every(request => !("enableBrowserModelTests" in request)));
+        const trace = JSON.parse(response.body).toolCalls[0];
+        if (!enabled) assert.match(trace.result.error, /not enabled/);
+        else {
+          assert.equal(trace.result.status, "completed");
+          assert.equal(trace.modelFingerprint, createHash("sha256").update(JSON.stringify([
+            model.project, model.main, model.patch, model.turtle
+          ])).digest("hex"));
+          assert.equal(trace.testedModel.project, model.project);
+        }
       }
     }
     assert.equal(invocations, 1);
@@ -570,25 +746,26 @@ test("Tool orchestration requests final progress at the limit for OpenAI-compati
     { id: "call-1", type: "function", function: { name: "search_docs", arguments: '{"query":"patch"}' } }
   ] } }] };
   const bounded = await runToolExchange("github", body, [
-    ...Array(4).fill(call),
+    ...Array(10).fill(call),
     { choices: [{ message: { content: "Progress; further testing needed." } }] }
   ]);
   assert.equal(bounded.status, 200);
   assert.equal(bounded.data.text, "Progress; further testing needed.");
   assert.equal(bounded.data.toolLimitReached, true);
-  assert.equal(bounded.data.toolCalls.length, 4);
-  assert.equal(bounded.requests.length, 5);
-  const finalRequest = bounded.requests[4].body;
+  assert.equal(bounded.data.toolCalls.length, 10);
+  assert.equal(bounded.requests.length, 11);
+  assert.notEqual(bounded.requests[9].body.tool_choice, "none");
+  const finalRequest = bounded.requests[10].body;
   assert.equal(finalRequest.tool_choice, "none");
   assert.match(finalRequest.messages.at(-1).content, /limit.*reached/i);
   assert.equal(finalRequest.messages.at(-2).role, "tool");
 
-  const ignored = await runToolExchange("github", body, Array(5).fill(call));
+  const ignored = await runToolExchange("github", body, Array(11).fill(call));
   assert.equal(ignored.status, 502);
   assert.match(ignored.data.error, /after the tool-call limit/i);
   assert.equal(ignored.data.toolLimitReached, true);
-  assert.equal(ignored.data.toolCalls.length, 4);
-  assert.equal(ignored.requests.length, 5);
+  assert.equal(ignored.data.toolCalls.length, 10);
+  assert.equal(ignored.requests.length, 11);
 
   const missing = await runToolExchange("github", body, [call, { choices: [{ message: { content: null } }] }]);
   assert.equal(missing.status, 502);
@@ -607,14 +784,15 @@ test("Gemini receives tool results and a finalization instruction at the limit",
     { functionCall: { name: "search_docs", args: { query: "patch" } }, thoughtSignature: "signature" }
   ] } }] };
   const bounded = await runToolExchange("gemini", body, [
-    ...Array(4).fill(call),
+    ...Array(10).fill(call),
     { candidates: [{ content: { parts: [{ text: '{"message":"Further testing needed."}' }] } }] }
   ]);
   assert.equal(bounded.status, 200);
   assert.equal(bounded.data.toolLimitReached, true);
-  assert.equal(bounded.data.toolCalls.length, 4);
+  assert.equal(bounded.data.toolCalls.length, 10);
   assert.equal(bounded.data.text, '{"message":"Further testing needed."}');
-  const finalRequest = bounded.requests[4].body;
+  assert.notEqual(bounded.requests[9].body.toolConfig?.functionCallingConfig?.mode, "NONE");
+  const finalRequest = bounded.requests[10].body;
   assert.equal(finalRequest.toolConfig.functionCallingConfig.mode, "NONE");
   assert.equal(finalRequest.generationConfig.responseMimeType, "application/json");
   assert.equal(finalRequest.contents.at(-1).parts[0].functionResponse.name, "search_docs");
@@ -791,6 +969,84 @@ test("Required model tests force the named tool, restore settings, and reject by
       });
       assert.equal(response.status, 400);
       assert.match(JSON.parse(response.body).error, /requireModelTest/);
+    }
+  }
+});
+
+test("Required browser experiments force execution and reject unmeasured reports", async () => {
+  for (const provider of ["gemini", "github"]) {
+    const gemini = provider === "gemini";
+    const tools = ["test_model_browser", "test_model", "search_docs"].map(name => ({ name, parameters: { type: "object" } }));
+    const body = {
+      enableLocalModelTests: true, enableBrowserModelTests: true, requireBrowserExperiment: true,
+      ...(gemini ? {
+        contents: [], tools: [{ functionDeclarations: tools }],
+        toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+        generationConfig: { temperature: 0.1 }, responseFormat: { responseMimeType: "application/json" }
+      } : { messages: [], tools: tools.map(fn => ({ type: "function", function: fn })), tool_choice: "auto" })
+    };
+    const args = { project: "project", main: "main", patch: "patch", turtle: "turtle",
+      outputs: ["POP"], experiments: [{ inputs: [{ code: "DENSITY", value: 0.1 }], steps: 0 }] };
+    const call = name => gemini
+      ? { candidates: [{ content: { role: "model", parts: [{ functionCall: { name, args } }] } }] }
+      : { choices: [{ message: { role: "assistant", tool_calls: [
+        { id: "browser", type: "function", function: { name, arguments: JSON.stringify(args) } }
+      ] } }] };
+    const final = gemini ? { candidates: [{ content: { parts: [{ text: "Report" }] } }] }
+      : { choices: [{ message: { content: "Report" } }] };
+    const completed = { status: "completed", experiments: [{ inputs: { DENSITY: 0.1 },
+      snapshots: [{ step: 0, time: 0, outputs: { POP: ["1630.000"] } }] }] };
+    for (const [first, result, status] of [
+      [final, completed, 502], [call("test_model"), completed, 502],
+      [call("search_docs"), completed, 502],
+      [call("test_model_browser"), { status: "error", error: "Unknown line chart" }, 502],
+      [call("test_model_browser"), { status: "completed", experiments: [] }, 502],
+      [call("test_model_browser"), { status: "completed", experiments: [null] }, 502],
+      [call("test_model_browser"), completed, 200]
+    ]) {
+      const responses = [first, final], requests = [];
+      let executions = 0;
+      const response = await proxyProviderRequest({
+        provider, body: JSON.stringify(body), config: workerEnv,
+        modelTest: async () => { throw new Error("Smoke testing cannot satisfy this requirement"); },
+        browserModelTest: async () => { executions++; return result; },
+        fetchImpl: async (url, options) => {
+          requests.push(JSON.parse(options.body));
+          assert.ok(responses.length, "Unexpected provider retry");
+          return new Response(JSON.stringify(responses.shift()), { status: 200 });
+        }
+      });
+      assert.equal(response.status, status);
+      assert.equal(requests[0].requireBrowserExperiment, undefined);
+      assert.equal(requests[0].enableBrowserModelTests, undefined);
+      if (gemini) {
+        assert.deepEqual(requests[0].toolConfig.functionCallingConfig,
+          { mode: "ANY", allowedFunctionNames: ["test_model_browser"] });
+        assert.deepEqual(requests[0].generationConfig, { temperature: 0.1 });
+      } else assert.deepEqual(requests[0].tool_choice, { type: "function", function: { name: "test_model_browser" } });
+      const data = JSON.parse(response.body);
+      if (executions) {
+        assert.deepEqual(data.toolCalls[0].result, result);
+        if (gemini) {
+          assert.deepEqual(requests[1].toolConfig, body.toolConfig);
+          assert.deepEqual(requests[1].generationConfig, { temperature: 0.1, responseMimeType: "application/json" });
+        } else assert.equal(requests[1].tool_choice, "auto");
+      } else assert.deepEqual(data.toolCalls, []);
+      if (status === 502) {
+        assert.match(data.error, /required.*(?:test_model_browser|browser experiment).*rejected/i);
+        assert.equal(data.text, undefined);
+      } else assert.equal(data.text, "Report");
+    }
+    for (const invalid of [
+      { ...body, requireBrowserExperiment: "true" }, { ...body, enableLocalModelTests: false },
+      { ...body, enableBrowserModelTests: false }, { ...body, tools: [] }, { ...body, requireModelTest: true }
+    ]) {
+      const response = await proxyProviderRequest({
+        provider, body: JSON.stringify(invalid), config: workerEnv,
+        fetchImpl: async () => { throw new Error("Invalid requests must not reach the provider"); }
+      });
+      assert.equal(response.status, 400);
+      assert.match(JSON.parse(response.body).error, /requireBrowserExperiment/);
     }
   }
 });

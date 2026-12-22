@@ -2,3 +2,7 @@
 !docker/
 !docker/model-test-runner.mjs
 !docker/model-test.Dockerfile
+!docker/browser-package.json
+!docker/browser-base.Dockerfile
+!docker/browser-test.Dockerfile
+!docker/browser-test-runner.mjs

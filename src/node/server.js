@@ -7,7 +7,8 @@ import { resolveConfig } from "../core/config.js";
 import { buildCorsHeaders, toTextResponse } from "../core/http.js";
 import { proxyProviderRequest } from "../core/proxy.js";
 import { resolveProvider } from "../core/routes.js";
-import { executeModelTest, isAllowedModelTestRequest, handleFinalModelTest } from "./model-test.js";
+import { executeModelTest, executeBrowserModelTest, isAllowedModelTestRequest, handleFinalModelTest } from "./model-test.js";
+import { startRplSession, executeRpl, stopRplSession } from "./rpl-session.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,6 +100,13 @@ const server = http.createServer(async (req, res) => {
       applyResponse(res, await handleFinalModelTest(req));
       return;
     }
+    if (pathname === "/api/rpl/start" || pathname === "/api/rpl/command" || pathname === "/api/rpl/stop") {
+      const executor = pathname === "/api/rpl/start" ? startRplSession
+        : pathname === "/api/rpl/command" ? input => executeRpl(input?.session, input?.command)
+          : input => stopRplSession(input?.session);
+      applyResponse(res, await handleFinalModelTest(req, executor));
+      return;
+    }
     const provider = resolveProvider(pathname);
     if (provider) {
       const body = await readRequestBody(req);
@@ -107,7 +115,9 @@ const server = http.createServer(async (req, res) => {
         body,
         config,
         fetchImpl: fetch,
-        modelTest: isAllowedModelTestRequest(req) ? executeModelTest : undefined
+        modelTest: isAllowedModelTestRequest(req) ? executeModelTest : undefined,
+        browserModelTest: isAllowedModelTestRequest(req) ? executeBrowserModelTest : undefined,
+        rplCommand: isAllowedModelTestRequest(req) ? executeRpl : undefined
       });
       applyResponse(res, response);
       return;
