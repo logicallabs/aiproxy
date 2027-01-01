@@ -43,12 +43,12 @@ pattern = "$route_pattern"
 zone_name = "$CF_ZONE_NAME"
 
 [vars]
-GEMINI_MODEL = "${CF_GEMINI_MODEL:-gemini-2.5-flash}"
+GEMINI_MODEL = "${CF_GEMINI_MODEL:-gemini-3.8-flash}"
 GEMINI_API_BASE = "${CF_GEMINI_API_BASE:-https://generativelanguage.googleapis.com}"
 GH_URL = "${CF_GH_URL:-https://models.inference.ai.azure.com/chat/completions}"
 OPENROUTER_URL = "${CF_OPENROUTER_URL:-https://openrouter.ai/api/v1/chat/completions}"
 DEEPSEEK_URL = "${CF_DEEPSEEK_URL:-https://api.deepseek.com/chat/completions}"
-UPSTREAM_TIMEOUT_MS = "${CF_UPSTREAM_TIMEOUT_MS:-30000}"
+UPSTREAM_TIMEOUT_MS = "${CF_UPSTREAM_TIMEOUT_MS:-240000}"
 
 [env.production]
 name = "${CF_PROD_WORKER_NAME:-aiproxy}"
@@ -60,12 +60,12 @@ pattern = "${CF_PROD_WORKER_ROUTE:-worker.example.com/*}"
 zone_name = "$CF_ZONE_NAME"
 
 [env.production.vars]
-GEMINI_MODEL = "${CF_GEMINI_MODEL:-gemini-2.5-flash}"
+GEMINI_MODEL = "${CF_GEMINI_MODEL:-gemini-3.8-flash}"
 GEMINI_API_BASE = "${CF_GEMINI_API_BASE:-https://generativelanguage.googleapis.com}"
 GH_URL = "${CF_GH_URL:-https://models.inference.ai.azure.com/chat/completions}"
 OPENROUTER_URL = "${CF_OPENROUTER_URL:-https://openrouter.ai/api/v1/chat/completions}"
 DEEPSEEK_URL = "${CF_DEEPSEEK_URL:-https://api.deepseek.com/chat/completions}"
-UPSTREAM_TIMEOUT_MS = "${CF_UPSTREAM_TIMEOUT_MS:-30000}"
+UPSTREAM_TIMEOUT_MS = "${CF_UPSTREAM_TIMEOUT_MS:-240000}"
 EOF
 
   echo "$tmp_config"

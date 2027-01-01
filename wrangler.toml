@@ -13,12 +13,12 @@ pattern = "staging-worker.example.com/*"
 zone_name = "example.com"
 
 [vars]
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 GH_URL = "https://models.inference.ai.azure.com/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-UPSTREAM_TIMEOUT_MS = "30000"
+UPSTREAM_TIMEOUT_MS = "240000"
 
 # Secrets (set once per environment, never stored here):
 #   npx wrangler secret put GEMINI_API_KEY
@@ -42,12 +42,12 @@ pattern = "staging-worker.example.com/*"
 zone_name = "example.com"
 
 [env.staging.vars]
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 GH_URL = "https://models.inference.ai.azure.com/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-UPSTREAM_TIMEOUT_MS = "30000"
+UPSTREAM_TIMEOUT_MS = "240000"
 
 # ---------------------------------------------------------------------------
 # Production environment  (npx wrangler deploy -e production)
@@ -62,9 +62,9 @@ pattern = "worker.example.com/*"
 zone_name = "example.com"
 
 [env.production.vars]
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 GH_URL = "https://models.inference.ai.azure.com/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-UPSTREAM_TIMEOUT_MS = "30000"
+UPSTREAM_TIMEOUT_MS = "240000"

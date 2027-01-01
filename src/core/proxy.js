@@ -1,7 +1,14 @@
 import { toJsonResponse } from "./http.js";
 import { executeDocumentTool } from "./document-tools.js";
 
-const MAX_TOOL_ROUNDS = 10;
+const MAX_TOOL_ROUNDS = 20;
+// Studio enforces the same per-tool limits in public/common/studio/ai/endpoints.js.
+const CLIENT_TOOL_LIMITS = { test_model: 8, test_model_browser: 4, run_rpl: 12 };
+const TOOL_LIMIT_ERRORS = {
+  test_model: `Local model test limit exceeded (${CLIENT_TOOL_LIMITS.test_model} tests per request).`,
+  test_model_browser: `Browser model test limit exceeded (${CLIENT_TOOL_LIMITS.test_model_browser} tests per request).`,
+  run_rpl: `RPL command limit exceeded (${CLIENT_TOOL_LIMITS.run_rpl} per request).`
+};
 const TOOL_LIMIT_INSTRUCTION = "The tool-call limit for this request has been reached. "
   + "Return your best progress in the requested response format, clearly state that no further tools are available, "
   + "and identify any unverified changes. Do not claim that a draft was tested unless that exact draft was tested successfully.";
@@ -368,7 +375,6 @@ function validateProviderConfig(providerConfig) {
 const MAX_CONTINUATION_BYTES = 2 * 1024 * 1024;
 const MAX_CLIENT_RESULT_BYTES = 256 * 1024;
 const MAX_CLIENT_REQUEST_BYTES = MAX_CONTINUATION_BYTES + MAX_CLIENT_RESULT_BYTES + 4096;
-const CLIENT_TOOL_LIMITS = { test_model: 4, test_model_browser: 2, run_rpl: 12 };
 const jsonBytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -508,9 +514,7 @@ async function proxyClientTools({ provider, providerConfig, config, fetchImpl, d
               : call.name === "test_model_browser" ? "Browser model testing is not enabled for this request."
                 : "RPL session is not enabled for this request.";
             else if (state.counts[call.name] >= CLIENT_TOOL_LIMITS[call.name]) {
-              error = call.name === "test_model" ? "Local model test limit exceeded (4 tests per request)."
-                : call.name === "test_model_browser" ? "Browser model test limit exceeded (2 tests per request)."
-                  : "RPL command limit exceeded (12 per request).";
+              error = TOOL_LIMIT_ERRORS[call.name];
             }
             if (error) { await record(call, { error }); continue; }
             state.counts[call.name]++;
@@ -624,19 +628,19 @@ async function proxyProviderRequest({ provider, body, config, fetchImpl = fetch,
   let toolLimitReached = false;
   let modelTestCount = 0;
   const boundedModelTest = preparedBody.enableLocalModelTests ? async (args) => {
-    if (modelTestCount >= 4) return { error: "Local model test limit exceeded (4 tests per request)." };
+    if (modelTestCount >= CLIENT_TOOL_LIMITS.test_model) return { error: TOOL_LIMIT_ERRORS.test_model };
     modelTestCount++;
     return modelTest(args);
   } : undefined;
   let browserTestCount = 0;
   const boundedBrowserTest = preparedBody.enableBrowserModelTests ? async args => {
-    if (browserTestCount >= 2) return { error: "Browser model test limit exceeded (2 tests per request)." };
+    if (browserTestCount >= CLIENT_TOOL_LIMITS.test_model_browser) return { error: TOOL_LIMIT_ERRORS.test_model_browser };
     browserTestCount++;
     return browserModelTest(args);
   } : undefined;
   let rplCount = 0;
   const boundedRpl = preparedBody.rplSession ? async command => {
-    if (rplCount >= 12) return { error: "RPL command limit exceeded (12 per request)." };
+    if (rplCount >= CLIENT_TOOL_LIMITS.run_rpl) return { error: TOOL_LIMIT_ERRORS.run_rpl };
     rplCount++;
     return rplCommand(preparedBody.rplSession, command);
   } : undefined;

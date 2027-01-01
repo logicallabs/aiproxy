@@ -492,7 +492,7 @@ test("one mixed provider round allows more than ten handoffs and retains all tra
   assert.equal(upstream, 2);
 });
 
-test("ten provider rounds are counted across RPL handoffs and an eleventh tool is rejected", async () => {
+test("provider rounds are counted across RPL handoffs and a tool after the last round is rejected", async () => {
   const requests = [];
   const opts = { provider: "github", config: workerEnv, fetchImpl: async (_url, options) => {
     requests.push(JSON.parse(options.body));
@@ -507,7 +507,7 @@ test("ten provider rounds are counted across RPL handoffs and an eleventh tool i
   };
   let response = await send({ clientTools: true, rplSession: "browser-session", messages: [],
     tools: [{ type: "function", function: { name: "run_rpl" } }] });
-  for (let round = 0; round < 10; round++) {
+  for (let round = 0; round < 12; round++) {
     assert.equal(response.data.continuation.round, round);
     assert.equal(response.data.clientToolCalls[0].id, `c${round + 1}`);
     response = await send({ clientTools: true, continuation: response.data.continuation,
@@ -516,10 +516,11 @@ test("ten provider rounds are counted across RPL handoffs and an eleventh tool i
   assert.equal(response.status, 502);
   assert.match(response.data.error, /tool-call limit/);
   assert.equal(response.data.toolLimitReached, true);
-  assert.equal(response.data.toolCalls.length, 10);
-  assert.deepEqual(response.data.toolCalls.map(call => call.result.response), Array.from({ length: 10 }, (_, i) => `${i}`));
-  assert.equal(requests.length, 11);
-  assert.equal(requests[10].tool_choice, "none");
+  assert.equal(response.data.toolCalls.length, 20);
+  assert.deepEqual(response.data.toolCalls.slice(0, 12).map(call => call.result.response), Array.from({ length: 12 }, (_, i) => `${i}`));
+  assert.ok(response.data.toolCalls.slice(12).every(call => /RPL command limit/.test(call.result.error)));
+  assert.equal(requests.length, 21);
+  assert.equal(requests[20].tool_choice, "none");
 });
 
 test("browser handoffs preserve results on upstream errors and enforce experiment success", async () => {
@@ -555,7 +556,7 @@ test("Worker accepts browser tools without Node executors and enforces per-tool 
   globalThis.fetch = async (_url, options) => {
     requests.push(JSON.parse(options.body));
     const number = requests.length;
-    return Response.json(number <= 10
+    return Response.json(number <= 20
       ? { choices: [{ message: { role: "assistant", tool_calls: [
         { id: `c${number}`, type: "function", function: { name: "test_model", arguments: "{}" } }
       ] } }] }
@@ -570,7 +571,7 @@ test("Worker accepts browser tools without Node executors and enforces per-tool 
   try {
     let response = await send({ clientTools: true, enableLocalModelTests: true, messages: [],
       tools: [{ type: "function", function: { name: "test_model" } }] });
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 8; i++) {
       assert.equal(response.status, 200);
       assert.equal(response.data.clientToolCalls[0].id, `c${i + 1}`);
       response = await send({ clientTools: true, continuation: response.data.continuation,
@@ -578,10 +579,10 @@ test("Worker accepts browser tools without Node executors and enforces per-tool 
     }
     assert.equal(response.data.text, "final");
     assert.equal(response.data.toolLimitReached, true);
-    assert.equal(response.data.toolCalls.length, 10);
-    assert.match(response.data.toolCalls[4].result.error, /limit exceeded/);
-    assert.equal(requests.length, 11);
-    assert.equal(requests[10].tool_choice, "none");
+    assert.equal(response.data.toolCalls.length, 20);
+    assert.match(response.data.toolCalls[8].result.error, /limit exceeded/);
+    assert.equal(requests.length, 21);
+    assert.equal(requests[20].tool_choice, "none");
     assert.ok(requests.every(body => !("clientTools" in body) && !("clientToolResults" in body)));
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -988,26 +989,26 @@ test("Tool orchestration requests final progress at the limit for OpenAI-compati
     { id: "call-1", type: "function", function: { name: "search_docs", arguments: '{"query":"patch"}' } }
   ] } }] };
   const bounded = await runToolExchange("github", body, [
-    ...Array(10).fill(call),
+    ...Array(20).fill(call),
     { choices: [{ message: { content: "Progress; further testing needed." } }] }
   ]);
   assert.equal(bounded.status, 200);
   assert.equal(bounded.data.text, "Progress; further testing needed.");
   assert.equal(bounded.data.toolLimitReached, true);
-  assert.equal(bounded.data.toolCalls.length, 10);
-  assert.equal(bounded.requests.length, 11);
-  assert.notEqual(bounded.requests[9].body.tool_choice, "none");
-  const finalRequest = bounded.requests[10].body;
+  assert.equal(bounded.data.toolCalls.length, 20);
+  assert.equal(bounded.requests.length, 21);
+  assert.notEqual(bounded.requests[19].body.tool_choice, "none");
+  const finalRequest = bounded.requests[20].body;
   assert.equal(finalRequest.tool_choice, "none");
   assert.match(finalRequest.messages.at(-1).content, /limit.*reached/i);
   assert.equal(finalRequest.messages.at(-2).role, "tool");
 
-  const ignored = await runToolExchange("github", body, Array(11).fill(call));
+  const ignored = await runToolExchange("github", body, Array(21).fill(call));
   assert.equal(ignored.status, 502);
   assert.match(ignored.data.error, /after the tool-call limit/i);
   assert.equal(ignored.data.toolLimitReached, true);
-  assert.equal(ignored.data.toolCalls.length, 10);
-  assert.equal(ignored.requests.length, 11);
+  assert.equal(ignored.data.toolCalls.length, 20);
+  assert.equal(ignored.requests.length, 21);
 
   const missing = await runToolExchange("github", body, [call, { choices: [{ message: { content: null } }] }]);
   assert.equal(missing.status, 502);
@@ -1026,15 +1027,15 @@ test("Gemini receives tool results and a finalization instruction at the limit",
     { functionCall: { name: "search_docs", args: { query: "patch" } }, thoughtSignature: "signature" }
   ] } }] };
   const bounded = await runToolExchange("gemini", body, [
-    ...Array(10).fill(call),
+    ...Array(20).fill(call),
     { candidates: [{ content: { parts: [{ text: '{"message":"Further testing needed."}' }] } }] }
   ]);
   assert.equal(bounded.status, 200);
   assert.equal(bounded.data.toolLimitReached, true);
-  assert.equal(bounded.data.toolCalls.length, 10);
+  assert.equal(bounded.data.toolCalls.length, 20);
   assert.equal(bounded.data.text, '{"message":"Further testing needed."}');
-  assert.notEqual(bounded.requests[9].body.toolConfig?.functionCallingConfig?.mode, "NONE");
-  const finalRequest = bounded.requests[10].body;
+  assert.notEqual(bounded.requests[19].body.toolConfig?.functionCallingConfig?.mode, "NONE");
+  const finalRequest = bounded.requests[20].body;
   assert.equal(finalRequest.toolConfig.functionCallingConfig.mode, "NONE");
   assert.equal(finalRequest.generationConfig.responseMimeType, "application/json");
   assert.equal(finalRequest.contents.at(-1).parts[0].functionResponse.name, "search_docs");
